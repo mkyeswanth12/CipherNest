@@ -161,7 +161,8 @@ pub async fn run_decrypt(
 pub async fn run_keygen() -> Result<()> {
     use ciphernest::crypto::keys::{generate_rsa_keypair, save_private_key_pem, save_public_key_pem};
     
-    let key_dir = PathBuf::from("keys");
+    let priv_path_default = crate::default_key_path_buf();
+    let key_dir = priv_path_default.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("keys"));
     
     // Check if key already exists
     let priv_path = key_dir.join("ciphernest_rsa_key");

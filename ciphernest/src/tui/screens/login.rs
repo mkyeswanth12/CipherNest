@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 use std::path::PathBuf;
@@ -23,11 +23,13 @@ pub struct LoginScreen {
 
 impl LoginScreen {
     pub fn new(session_mgr: Arc<Mutex<SessionManager>>, key_path: Option<PathBuf>) -> Self {
-        let default_key_path = key_path.unwrap_or_else(|| PathBuf::from("keys").join("ciphernest_rsa_key"));
+        let default_key_path = key_path.unwrap_or_else(crate::default_key_path_buf);
 
         Self {
             session_mgr,
-            key_path: default_key_path.to_string_lossy().to_string(),
+            // Start empty so typing/pasting a path doesn't append to the
+            // default; attempt_login falls back to default_key_path.
+            key_path: String::new(),
             passphrase: String::new(),
             focused_field: 0,
             error_msg: None,
@@ -68,6 +70,7 @@ impl LoginScreen {
         };
         
         let key_paragraph = Paragraph::new(key_display)
+            .wrap(Wrap { trim: false })
             .style(key_style)
             .block(Block::default()
                 .borders(Borders::ALL)
@@ -89,6 +92,7 @@ impl LoginScreen {
         };
         
         let pass_paragraph = Paragraph::new(pass_display)
+            .wrap(Wrap { trim: false })
             .style(pass_style)
             .block(Block::default()
                 .borders(Borders::ALL)
@@ -110,13 +114,43 @@ impl LoginScreen {
         }
     }
 
+    /// Append pasted text to the focused field. Uses the first line only
+    /// (paths and passphrases are single-line values).
+    pub fn handle_paste(&mut self, text: String) {
+        let pasted = text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if pasted.is_empty() {
+            return;
+        }
+        if self.focused_field == 0 {
+            self.key_path.push_str(&pasted);
+        } else {
+            self.passphrase.push_str(&pasted);
+        }
+        self.error_msg = None;
+    }
+
     pub async fn handle_key(&mut self, key: KeyEvent) -> Result<Option<Screen>> {
         match key.code {
-            KeyCode::Tab | KeyCode::Down | KeyCode::Char('j') => {
+            // NOTE: no Char('j')/Char('k') here — printable characters must
+            // always type into the focused text field (paths contain j/k).
+            KeyCode::Tab | KeyCode::Down => {
                 self.focused_field = (self.focused_field + 1) % 2;
             }
-            KeyCode::BackTab | KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::BackTab | KeyCode::Up => {
                 self.focused_field = (self.focused_field + 1) % 2;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.focused_field == 0 {
+                    self.key_path.clear();
+                } else {
+                    self.passphrase.clear();
+                }
+                self.error_msg = None;
             }
             KeyCode::Enter => {
                 if self.focused_field == 0 {

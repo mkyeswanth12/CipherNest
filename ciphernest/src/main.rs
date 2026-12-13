@@ -63,9 +63,15 @@ enum Commands {
 }
 
 fn default_key_path() -> String {
-    PathBuf::from("keys").join("ciphernest_rsa_key")
-        .to_string_lossy()
-        .to_string()
+    default_key_path_buf().to_string_lossy().to_string()
+}
+
+pub fn default_key_path_buf() -> PathBuf {
+    if let Some(home) = dirs::home_dir() {
+        home.join(".ssh").join("ciphernest").join("keys").join("ciphernest_rsa_key")
+    } else {
+        PathBuf::from("keys").join("ciphernest_rsa_key")
+    }
 }
 
 fn print_help() {
@@ -85,7 +91,7 @@ fn print_help() {
     println!("    ls [PATH] [-l]       List encrypted files in the vault database");
     println!();
     println!("GLOBAL OPTIONS:");
-    println!("    -k, --key <PATH>          Path to RSA private key [default: ~/.ciphernest/keys/ciphernest_rsa_key]");
+    println!("    -k, --key <PATH>          Path to RSA private key [default: ~/.ssh/ciphernest/keys/ciphernest_rsa_key]");
     println!("    --passphrase-stdin        Read passphrase from stdin");
     println!("    -h, --help                Print help");
     println!("    -V, --version             Print version");

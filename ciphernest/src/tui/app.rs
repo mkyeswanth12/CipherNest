@@ -51,14 +51,14 @@ impl App {
     pub async fn run(&mut self) -> Result<()> {
         // Setup terminal
         crossterm::terminal::enable_raw_mode()?;
-        crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
-        
+        crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen, crossterm::event::EnableBracketedPaste)?;
+
         let res = self.run_loop().await;
-        
+
         // Cleanup
-        crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
+        crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste, crossterm::terminal::LeaveAlternateScreen)?;
         crossterm::terminal::disable_raw_mode()?;
-        
+
         res
     }
 
@@ -91,8 +91,15 @@ impl App {
 
             // Handle events
             if event::poll(Duration::from_millis(50))? {
-                if let Event::Key(key) = event::read()? {
-                    self.handle_key(key).await?;
+                match event::read()? {
+                    Event::Key(key) => self.handle_key(key).await?,
+                    Event::Paste(text) => {
+                        // Pasted text goes to the login fields (other screens ignore it)
+                        if self.current_screen == Screen::Login {
+                            self.login_screen.handle_paste(text);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -117,6 +124,11 @@ impl App {
 
         if let Some(screen) = next_screen {
             self.current_screen = screen;
+            // Refresh browser on entry: name maps require an unlocked
+            // session, so entries loaded at startup (pre-login) are stale.
+            if screen == Screen::Browser {
+                self.browser_screen.refresh_sync();
+            }
         }
 
         Ok(())

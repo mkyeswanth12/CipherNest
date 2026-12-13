@@ -10,7 +10,9 @@ files and an encrypted metadata database.
 - ⚡ Streaming encryption in 64 KiB chunks with a unique nonce per chunk —
   constant memory usage, files of any size (tested to 3.4 GB)
 - 📁 Recursive folder encryption that preserves the directory tree while
-  replacing every folder and file name on disk with a hash-based stored name
+  replacing every folder and file name on disk with a hash-based stored name —
+  including empty folders, which are mirrored as hashed empty dirs
+- 🏷️ Custom encrypted-file extension via `--extension` (default `.ciphernest`)
 - 🗄️ **SQLCipher-encrypted database** tracks vaults, the file tree, and
   original-name mappings — original filenames exist only inside the encrypted DB
 - 🖥️ Interactive TUI (ratatui) with file browser, original-name display,
@@ -83,8 +85,8 @@ make build && make install   # installs to ~/.local/bin
 ciphernest keygen
 ```
 
-This creates `keys/ciphernest_rsa_key` (passphrase-encrypted) and
-`keys/ciphernest_rsa_key.pub` in the current directory and asks you to set
+This creates `~/.ssh/ciphernest/keys/ciphernest_rsa_key` (passphrase-encrypted)
+and `~/.ssh/ciphernest/keys/ciphernest_rsa_key.pub` and asks you to set
 (and confirm) a passphrase interactively.
 
 ### 2. Encrypt a folder
@@ -128,7 +130,7 @@ ciphernest ls [PATH] [-l/--long]            List encrypted files from the vault 
 ciphernest list                             Alias for ls
 
 Global options:
-  -k, --key <PATH>        Path to RSA private key [default: keys/ciphernest_rsa_key]
+  -k, --key <PATH>        Path to RSA private key [default: ~/.ssh/ciphernest/keys/ciphernest_rsa_key]
   --passphrase-stdin      Read passphrase from stdin (for scripts/pipes)
   -h, --help              Print help
   -V, --version           Print version
@@ -141,11 +143,19 @@ Notes:
   (`video.mp4` → `video.ciphernest`).
 - `--extension <EXT>` chooses the encrypted-file extension (default
   `ciphernest`): `--extension vault` stores files as `*.vault`. Decryption
-  detects files by magic bytes, so mixed extensions in one folder work; pass
-  the same extension on decrypt to restore hashed folder names exactly.
+  detects files by magic bytes and resolves folder names from the database,
+  so mixed extensions in one folder work — and decrypting with a different
+  `--extension` than encrypting still restores the exact original tree.
+- Empty folders are encrypted/decrypted like files: they become hashed empty
+  directories on disk and are recreated under their original names on decrypt.
+- If an encrypted file is **moved to a different folder**, decrypting still
+  recovers its original filename in its current location. Single-file decrypt
+  with no destination defaults to the original filename next to the encrypted
+  file (from the database, falling back to extension-stripping).
 - `ls` reads the SQLCipher database (`<key>.db` next to your private key), so
   it only lists files recorded by folder operations and single-file
-  encrypt/decrypt. It shows each file once, in its latest state.
+  encrypt/decrypt. It shows each file once, in its latest state, and skips
+  records whose stored file was deleted from disk.
 - Legacy folders encrypted by older versions (`.xyris` files / plaintext
   `.xyris_map`) remain decryptable; no new plaintext map files are written.
 
@@ -168,7 +178,22 @@ Notes:
 (`$TMPDIR/ciphernest_<original name>`), plays it with `mpv`, and deletes the
 temporary file afterwards. The browser shows **original filenames** for
 encrypted files and folders, resolved from the encrypted database — hashed
-stored names are never displayed.
+stored names are never displayed. Files encrypted with any custom
+`--extension` are detected the same way (database + magic bytes) and can be
+played/decrypted from the TUI. On the login screen, `Tab`/`↑`/`↓` switch
+fields, pasting is supported, and `Ctrl+U` clears the current field.
+
+**Icons:** every entry shows a base icon by type, plus a second 🔒 icon when
+encrypted:
+
+| Entry | Icon |
+|---|---|
+| Folder | 📁 |
+| Encrypted folder | 📁🔒 |
+| Video | 🎬 |
+| Encrypted video | 🎬🔒 |
+| File | 📄 |
+| Encrypted file | 📄🔒 |
 
 ## Security Considerations
 

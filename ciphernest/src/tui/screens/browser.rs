@@ -79,16 +79,16 @@ impl BrowserScreen {
 
         // File list
         let items: Vec<ListItem> = self.entries.iter().map(|e| {
-            let icon = if e.is_dir {
+            // Two-icon scheme: base icon by type, plus a second 🔒 icon
+            // (yellow) whenever the entry is encrypted.
+            let base_icon = if e.is_dir {
                 "📁 "
             } else if e.is_video {
                 "🎬 "
-            } else if e.is_encrypted {
-                "🔒 "
             } else {
                 "📄 "
             };
-            
+
             let style = if e.is_encrypted {
                 Style::default().fg(Color::Yellow)
             } else if e.is_video {
@@ -98,11 +98,14 @@ impl BrowserScreen {
             } else {
                 Style::default()
             };
-            
-            ListItem::new(Line::from(vec![
-                Span::styled(icon, style),
-                Span::styled(&e.display_name, style),
-            ]))
+
+            let mut spans = vec![Span::styled(base_icon, style)];
+            if e.is_encrypted {
+                spans.push(Span::styled("🔒 ", Style::default().fg(Color::Yellow)));
+            }
+            spans.push(Span::styled(&e.display_name, style));
+
+            ListItem::new(Line::from(spans))
         }).collect();
 
         let list = List::new(items)
@@ -128,7 +131,8 @@ impl BrowserScreen {
                 Span::styled("k: key mgr  ", Style::default().fg(Color::DarkGray)),
                 Span::styled("s: settings  ", Style::default().fg(Color::DarkGray)),
                 Span::styled("l: lock  ", Style::default().fg(Color::Red)),
-                Span::styled("q: quit", Style::default().fg(Color::DarkGray)),
+                Span::styled("q: quit  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("🔒 = encrypted", Style::default().fg(Color::Yellow)),
             ])
         };
         
@@ -208,7 +212,7 @@ impl BrowserScreen {
         }
     }
 
-    fn refresh_sync(&mut self) {
+    pub fn refresh_sync(&mut self) {
         self.load_name_maps();
         self.load_entries();
     }
@@ -292,11 +296,14 @@ impl BrowserScreen {
                 let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
                 
                 if is_dir {
+                    // A dir is "encrypted" (hashed vault dir) when its on-disk
+                    // name resolves through the DB dir-name map.
+                    let is_encrypted = self.dir_name_map.contains_key(&name);
                     let display_name = self.dir_name_map.get(&name).cloned().unwrap_or(name);
                     self.entries.push(FileEntry {
                         path,
                         is_dir: true,
-                        is_encrypted: false,
+                        is_encrypted,
                         is_video: false,
                         display_name,
                     });
@@ -306,13 +313,39 @@ impl BrowserScreen {
                         .map(|e| e.to_lowercase())
                         .unwrap_or_default();
                     
-                    let is_video = matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v");
-                    let is_encrypted = name.ends_with(".ciphernest") || name.ends_with(".xyris");
-                    
+                    // Extension-agnostic detection: DB rename-map membership
+                    // first (covers custom --extension), then magic bytes,
+                    // then legacy default suffixes.
+                    let in_db_map = self.rename_map.contains_key(&name);
+                    let is_encrypted = in_db_map
+                        || name.ends_with(".ciphernest")
+                        || name.ends_with(".xyris")
+                        || ciphernest::crypto::is_xyris_file(&path);
+
                     let display_name = if is_encrypted {
-                        self.rename_map.get(&name).cloned().unwrap_or(name)
+                        self.rename_map.get(&name).cloned().unwrap_or_else(|| {
+                            // No DB record (e.g. encrypted under another key):
+                            // strip the extension so the name is at least readable.
+                            match name.rsplit_once('.') {
+                                Some((stem, _)) => stem.to_string(),
+                                None => name.clone(),
+                            }
+                        })
                     } else {
                         name
+                    };
+
+                    // For encrypted files the on-disk extension is meaningless;
+                    // detect video from the resolved original filename.
+                    let is_video = if is_encrypted {
+                        let orig_ext = Path::new(&display_name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_lowercase())
+                            .unwrap_or_default();
+                        matches!(orig_ext.as_str(), "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v")
+                    } else {
+                        matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v")
                     };
 
                     self.entries.push(FileEntry {
@@ -473,8 +506,8 @@ impl BrowserScreen {
         }
 
         let entry = &self.entries[idx];
-        
-        if !entry.is_encrypted {
+
+        if entry.is_dir || !entry.is_encrypted {
             return Ok(());
         }
 
