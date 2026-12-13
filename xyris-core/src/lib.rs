@@ -1,0 +1,80 @@
+pub mod crypto;
+pub mod db;
+pub mod error;
+pub mod fs;
+pub mod session;
+
+mod ffi;
+
+pub use error::{Result, XyrisError};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::keys::{generate_rsa_keypair, PrivateKey, PublicKey, save_private_key_pem};
+    use crate::crypto::hybrid::{encrypt_file, decrypt_file, is_xyris_file};
+    use crate::crypto::symmetric::{encrypt_file as enc_sym, decrypt_file as dec_sym, generate_key};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_rsa_keygen() {
+        let (priv_key, pub_key) = generate_rsa_keypair(2048).unwrap();
+        assert_eq!(priv_key.size(), 256);
+        assert_eq!(pub_key.size(), 256);
+    }
+
+    #[test]
+    fn test_hybrid_encrypt_decrypt() {
+        let dir = tempdir().unwrap();
+        let (priv_key, pub_key) = generate_rsa_keypair(2048).unwrap();
+
+        let plaintext = b"Hello, Xyris! This is a test message.";
+        let src = dir.path().join("test.txt");
+        let encrypted = dir.path().join("test.xyris");
+        let decrypted = dir.path().join("test_decrypted.txt");
+
+        fs::write(&src, plaintext).unwrap();
+
+        encrypt_file(&src, &encrypted, &pub_key).unwrap();
+        assert!(is_xyris_file(&encrypted));
+
+        decrypt_file(&encrypted, &decrypted, &priv_key).unwrap();
+
+        let result = fs::read(&decrypted).unwrap();
+        assert_eq!(result, plaintext);
+    }
+
+    #[test]
+    fn test_symmetric_encrypt_decrypt() {
+        let dir = tempdir().unwrap();
+        let key = generate_key();
+
+        let plaintext = b"Symmetric encryption test";
+        let src = dir.path().join("sym.txt");
+        let encrypted = dir.path().join("sym.enc");
+        let decrypted = dir.path().join("sym_dec.txt");
+
+        fs::write(&src, plaintext).unwrap();
+
+        enc_sym(&src, &encrypted, &key).unwrap();
+        dec_sym(&encrypted, &decrypted, &key).unwrap();
+
+        let result = fs::read(&decrypted).unwrap();
+        assert_eq!(result, plaintext);
+    }
+
+    #[test]
+    fn test_wrong_passphrase() {
+        let dir = tempdir().unwrap();
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+
+        // Save with passphrase using the library function
+        let key_path = dir.path().join("key.pem");
+        save_private_key_pem(&priv_key, &key_path, Some("correct_passphrase")).unwrap();
+
+        // Try to load with wrong passphrase
+        let loaded = PrivateKey::load(&key_path, Some("wrong_passphrase"));
+        assert!(loaded.is_err());
+    }
+}

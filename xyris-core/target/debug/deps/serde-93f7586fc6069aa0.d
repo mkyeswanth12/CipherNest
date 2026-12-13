@@ -1,0 +1,14 @@
+/home/xyris-brain/Documents/Xyris-Brain/xyris/xyris-core/target/debug/deps/serde-93f7586fc6069aa0.d: /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /home/xyris-brain/Documents/Xyris-Brain/xyris/xyris-core/target/debug/build/serde-c0f05d80cfeb4ff4/out/private.rs
+
+/home/xyris-brain/Documents/Xyris-Brain/xyris/xyris-core/target/debug/deps/libserde-93f7586fc6069aa0.rlib: /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /home/xyris-brain/Documents/Xyris-Brain/xyris/xyris-core/target/debug/build/serde-c0f05d80cfeb4ff4/out/private.rs
+
+/home/xyris-brain/Documents/Xyris-Brain/xyris/xyris-core/target/debug/deps/libserde-93f7586fc6069aa0.rmeta: /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs /home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs /home/xyris-brain/Documents/Xyris-Brain/xyris/xyris-core/target/debug/build/serde-c0f05d80cfeb4ff4/out/private.rs
+
+/home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/lib.rs:
+/home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/integer128.rs:
+/home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/mod.rs:
+/home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/de.rs:
+/home/xyris-brain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.229/src/private/ser.rs:
+/home/xyris-brain/Documents/Xyris-Brain/xyris/xyris-core/target/debug/build/serde-c0f05d80cfeb4ff4/out/private.rs:
+
+# env-dep:OUT_DIR=/home/xyris-brain/Documents/Xyris-Brain/xyris/xyris-core/target/debug/build/serde-c0f05d80cfeb4ff4/out
