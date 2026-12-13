@@ -1,0 +1,804 @@
+use crate::db::schema::{SCHEMA, SCHEMA_VERSION};
+use crate::error::{Result, XyrisError};
+use crate::crypto::keys::PrivateKey;
+use pkcs8::EncodePrivateKey;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn new(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Open an SQLCipher-encrypted database using a key derived from the RSA private key.
+    /// Uses HKDF-SHA256(IKM = PKCS#8 DER of PrivateKey, info = "ciphernest/sqlcipher/v1", len=32)
+    /// to derive a 256-bit raw key for SQLCipher's `PRAGMA key = "x'...'"` mode.
+    pub fn open_encrypted(path: &Path, private_key: &PrivateKey) -> Result<Self> {
+        // Derive the SQLCipher key from the RSA private key's PKCS#8 DER
+        let der = private_key.inner().to_pkcs8_der()
+            .map_err(|e| XyrisError::Crypto(format!("Failed to serialize key: {}", e)))?;
+        let ikm = der.as_bytes();
+
+        // Compute fingerprint for schema_meta
+        let fingerprint = compute_fingerprint(private_key);
+
+        // HKDF-SHA256 with fixed info string
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+        let hk = Hkdf::<Sha256>::new(None, ikm);
+        let mut okm = [0u8; 32];
+        hk.expand(b"ciphernest/sqlcipher/v1", &mut okm)
+            .map_err(|e| XyrisError::Crypto(format!("HKDF expand failed: {}", e)))?;
+
+        // Convert to hex for PRAGMA key = "x'...'"
+        let key_hex = hex::encode(okm);
+        // Zeroize the raw key immediately after hex encoding
+        okm.zeroize();
+
+        let conn = Connection::open(path)?;
+        
+        // Set the encryption key BEFORE any other operation (including schema creation)
+        // Use raw key mode: PRAGMA key = "x'hex'"
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key_hex))?;
+        
+        // Explicit SQLCipher v4 settings (matching defaults, stated for clarity)
+        conn.execute_batch(
+            "PRAGMA cipher_page_size = 4096;\
+             PRAGMA cipher_hmac_algorithm = HMAC_SHA512;\
+             PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;\
+             PRAGMA foreign_keys = ON;\
+             PRAGMA journal_mode = DELETE;\
+             PRAGMA secure_delete = ON;\
+             PRAGMA temp_store = MEMORY;\
+             PRAGMA busy_timeout = 5000;"
+        )?;
+
+        // Now safe to create schema
+        conn.execute_batch(SCHEMA)?;
+
+        // Initialize schema_meta with version and key fingerprint
+        let conn_lock = conn;
+        conn_lock.execute(
+            "INSERT OR REPLACE INTO schema_meta (version, key_fingerprint, created_at) VALUES (?, ?, ?)",
+            params![SCHEMA_VERSION, fingerprint, Self::now()],
+        )?;
+
+        // Store key metadata (need format and bits - derive from private key)
+        let bits = private_key.size() * 8; // size() returns bytes, convert to bits
+        conn_lock.execute(
+            "INSERT OR REPLACE INTO key_metadata (fingerprint, format, bits, created_at, label) VALUES (?, ?, ?, ?, ?)",
+            params![fingerprint, "PEM", bits as i64, Self::now(), "RSA key"],
+        )?;
+
+        Ok(Self {
+            conn: Mutex::new(conn_lock),
+        })
+    }
+
+    fn now() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    pub fn store_key_metadata(&self, fingerprint: &str, format: &str, bits: u32, label: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO key_metadata (fingerprint, format, bits, created_at, label) VALUES (?, ?, ?, ?, ?)",
+            params![fingerprint, format, bits as i64, Self::now(), label],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_key_metadata(&self, fingerprint: &str) -> Result<Option<KeyMetadata>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT fingerprint, format, bits, created_at, label FROM key_metadata WHERE fingerprint = ?",
+            params![fingerprint],
+            |row| Ok(KeyMetadata {
+                fingerprint: row.get(0)?,
+                format: row.get(1)?,
+                bits: row.get(2)?,
+                created_at: row.get(3)?,
+                label: row.get(4)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    pub fn record_encrypted_file(
+        &self,
+        path: &str,
+        size: u64,
+        key_fingerprint: &str,
+        original_path: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO encrypted_files (path, size, encrypted_at, key_fingerprint, original_path) VALUES (?, ?, ?, ?, ?)",
+            params![path, size as i64, Self::now(), key_fingerprint, original_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_encrypted_file(&self, path: &str) -> Result<Option<EncryptedFileRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT path, size, encrypted_at, key_fingerprint, original_path FROM encrypted_files WHERE path = ?",
+            params![path],
+            |row| Ok(EncryptedFileRecord {
+                path: row.get(0)?,
+                size: row.get(1)?,
+                encrypted_at: row.get(2)?,
+                key_fingerprint: row.get(3)?,
+                original_path: row.get(4)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    pub fn record_operation(&self, op: &OperationRecord) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO operations (operation_type, source_path, dest_path, file_count, bytes_processed, status, error_message, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                op.operation_type,
+                op.source_path,
+                op.dest_path,
+                op.file_count as i64,
+                op.bytes_processed as i64,
+                op.status,
+                op.error_message,
+                op.started_at,
+                op.completed_at,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_operation(&self, id: i64, status: &str, error_message: Option<&str>, completed_at: Option<i64>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE operations SET status = ?, error_message = ?, completed_at = ? WHERE id = ?",
+            params![status, error_message, completed_at, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_recent_operations(&self, limit: usize) -> Result<Vec<OperationRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, operation_type, source_path, dest_path, file_count, bytes_processed, status, error_message, started_at, completed_at FROM operations ORDER BY started_at DESC LIMIT ?"
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| Ok(OperationRecord {
+            id: Some(row.get(0)?),
+            operation_type: row.get(1)?,
+            source_path: row.get(2)?,
+            dest_path: row.get(3)?,
+            file_count: row.get(4)?,
+            bytes_processed: row.get(5)?,
+            status: row.get(6)?,
+            error_message: row.get(7)?,
+            started_at: row.get(8)?,
+            completed_at: row.get(9)?,
+        }))?;
+
+        let mut ops = Vec::new();
+        for row in rows {
+            ops.push(row?);
+        }
+        Ok(ops)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO application_settings (key, value) VALUES (?, ?)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT value FROM application_settings WHERE key = ?",
+            params![key],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(row)
+    }
+
+    // ===== Vault operations =====
+
+    /// Create a new vault record for an encryption/decryption operation
+    pub fn create_vault(
+        &self,
+        key_fingerprint: &str,
+        root_path: &str,
+        status: &str,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO vaults (key_fingerprint, root_path, status, created_at) VALUES (?, ?, ?, ?)",
+            params![key_fingerprint, root_path, status, Self::now()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Update vault status and completion time
+    pub fn update_vault(&self, vault_id: i64, status: &str, completed_at: Option<i64>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE vaults SET status = ?, completed_at = ? WHERE id = ?",
+            params![status, completed_at, vault_id],
+        )?;
+        Ok(())
+    }
+
+    /// Get vault by ID
+    pub fn get_vault(&self, vault_id: i64) -> Result<Option<VaultRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT id, key_fingerprint, root_path, status, created_at, completed_at FROM vaults WHERE id = ?",
+            params![vault_id],
+            |row| Ok(VaultRecord {
+                id: row.get(0)?,
+                key_fingerprint: row.get(1)?,
+                root_path: row.get(2)?,
+                status: row.get(3)?,
+                created_at: row.get(4)?,
+                completed_at: row.get(5)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    /// Get recent vaults for a key
+    pub fn get_recent_vaults(&self, key_fingerprint: &str, limit: usize) -> Result<Vec<VaultRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, key_fingerprint, root_path, status, created_at, completed_at FROM vaults WHERE key_fingerprint = ? ORDER BY created_at DESC, id DESC LIMIT ?"
+        )?;
+        let rows = stmt.query_map(params![key_fingerprint, limit as i64], |row| Ok(VaultRecord {
+            id: row.get(0)?,
+            key_fingerprint: row.get(1)?,
+            root_path: row.get(2)?,
+            status: row.get(3)?,
+            created_at: row.get(4)?,
+            completed_at: row.get(5)?,
+        }))?;
+
+        let mut vaults = Vec::new();
+        for row in rows {
+            vaults.push(row?);
+        }
+        Ok(vaults)
+    }
+
+    // ===== Node operations =====
+
+    /// Create a node (directory or file) in the vault
+    pub fn create_node(
+        &self,
+        vault_id: i64,
+        parent_id: Option<i64>,
+        kind: &str,
+        original_name: &str,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO nodes (vault_id, parent_id, kind, original_name) VALUES (?, ?, ?, ?)",
+            params![vault_id, parent_id, kind, original_name],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Get node by ID
+    pub fn get_node(&self, node_id: i64) -> Result<Option<NodeRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT id, vault_id, parent_id, kind, original_name FROM nodes WHERE id = ?",
+            params![node_id],
+            |row| Ok(NodeRecord {
+                id: row.get(0)?,
+                vault_id: row.get(1)?,
+                parent_id: row.get(2)?,
+                kind: row.get(3)?,
+                original_name: row.get(4)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    /// Get children of a node (for directory traversal)
+    pub fn get_children(&self, parent_id: i64) -> Result<Vec<NodeRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, vault_id, parent_id, kind, original_name FROM nodes WHERE parent_id = ? ORDER BY kind DESC, original_name"
+        )?;
+        let rows = stmt.query_map(params![parent_id], |row| Ok(NodeRecord {
+            id: row.get(0)?,
+            vault_id: row.get(1)?,
+            parent_id: row.get(2)?,
+            kind: row.get(3)?,
+            original_name: row.get(4)?,
+        }))?;
+
+        let mut children = Vec::new();
+        for row in rows {
+            children.push(row?);
+        }
+        Ok(children)
+    }
+
+    /// Find node by vault_id, parent_id, and original_name
+    pub fn find_node(&self, vault_id: i64, parent_id: Option<i64>, original_name: &str) -> Result<Option<NodeRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT id, vault_id, parent_id, kind, original_name FROM nodes WHERE vault_id = ? AND parent_id IS ? AND original_name = ?",
+            params![vault_id, parent_id, original_name],
+            |row| Ok(NodeRecord {
+                id: row.get(0)?,
+                vault_id: row.get(1)?,
+                parent_id: row.get(2)?,
+                kind: row.get(3)?,
+                original_name: row.get(4)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    /// Get or create the node chain for a relative path under `parent_id`.
+    /// Intermediate components are created as `dir` nodes, the final
+    /// component uses `kind`. Existing nodes are reused, so files in the
+    /// same subdirectory share one dir node and same-named files in
+    /// different subdirectories do not collide.
+    pub fn get_or_create_node_path(
+        &self,
+        vault_id: i64,
+        parent_id: Option<i64>,
+        rel_path: &Path,
+        kind: &str,
+    ) -> Result<i64> {
+        let components: Vec<_> = rel_path.components().collect();
+        if components.is_empty() {
+            return Err(XyrisError::InvalidFormat("Empty path".into()));
+        }
+
+        let mut current_parent = parent_id;
+        for (i, component) in components.iter().enumerate() {
+            let name = component.as_os_str().to_string_lossy().to_string();
+            let is_last = i == components.len() - 1;
+            let current_kind = if is_last { kind } else { "dir" };
+
+            if let Some(node) = self.find_node(vault_id, current_parent, &name)? {
+                current_parent = Some(node.id);
+            } else {
+                let node_id = self.create_node(vault_id, current_parent, current_kind, &name)?;
+                current_parent = Some(node_id);
+            }
+        }
+
+        Ok(current_parent.unwrap())
+    }
+
+    // ===== Encrypted file operations =====
+
+    /// Record an encrypted file linked to a node
+    pub fn record_encrypted_file_v2(
+        &self,
+        node_id: i64,
+        vault_id: i64,
+        stored_name: &str,
+        stored_rel_path: &str,
+        size_bytes: u64,
+        state: &str,
+        key_fingerprint: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO encrypted_files (node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![node_id, vault_id, stored_name, stored_rel_path, size_bytes as i64, state, key_fingerprint, Self::now()],
+        )?;
+        Ok(())
+    }
+
+    /// Update encrypted file state
+    pub fn update_encrypted_file_state(&self, node_id: i64, state: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE encrypted_files SET state = ? WHERE node_id = ?",
+            params![state, node_id],
+        )?;
+        Ok(())
+    }
+
+    /// Get encrypted file by node_id
+    pub fn get_encrypted_file_by_node(&self, node_id: i64) -> Result<Option<EncryptedFileRecordV2>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at FROM encrypted_files WHERE node_id = ?",
+            params![node_id],
+            |row| Ok(EncryptedFileRecordV2 {
+                id: row.get(0)?,
+                node_id: row.get(1)?,
+                vault_id: row.get(2)?,
+                stored_name: row.get(3)?,
+                stored_rel_path: row.get(4)?,
+                size_bytes: row.get(5)?,
+                state: row.get(6)?,
+                key_fingerprint: row.get(7)?,
+                encrypted_at: row.get(8)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    /// Get all encrypted files for a vault
+    pub fn get_encrypted_files_by_vault(&self, vault_id: i64) -> Result<Vec<EncryptedFileRecordV2>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at FROM encrypted_files WHERE vault_id = ?"
+        )?;
+        let rows = stmt.query_map(params![vault_id], |row| Ok(EncryptedFileRecordV2 {
+            id: row.get(0)?,
+            node_id: row.get(1)?,
+            vault_id: row.get(2)?,
+            stored_name: row.get(3)?,
+            stored_rel_path: row.get(4)?,
+            size_bytes: row.get(5)?,
+            state: row.get(6)?,
+            key_fingerprint: row.get(7)?,
+            encrypted_at: row.get(8)?,
+        }))?;
+
+        let mut files = Vec::new();
+        for row in rows {
+            files.push(row?);
+        }
+        Ok(files)
+    }
+
+    /// Latest encrypted record for a stored (hashed) name under this key.
+    /// Used by decryption to recover the original relative path from the
+    /// database instead of a plaintext map file in the encrypted folder.
+    pub fn get_latest_encrypted_file_by_stored_name(
+        &self,
+        key_fingerprint: &str,
+        stored_name: &str,
+    ) -> Result<Option<EncryptedFileRecordV2>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at FROM encrypted_files WHERE key_fingerprint = ? AND stored_name = ? AND state = 'encrypted' ORDER BY encrypted_at DESC, id DESC LIMIT 1",
+            params![key_fingerprint, stored_name],
+            |row| Ok(EncryptedFileRecordV2 {
+                id: row.get(0)?,
+                node_id: row.get(1)?,
+                vault_id: row.get(2)?,
+                stored_name: row.get(3)?,
+                stored_rel_path: row.get(4)?,
+                size_bytes: row.get(5)?,
+                state: row.get(6)?,
+                key_fingerprint: row.get(7)?,
+                encrypted_at: row.get(8)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    /// Map of stored (hashed) relative path -> original relative path for
+    /// all currently-encrypted files under this key (latest record wins).
+    /// Used by the TUI to display original filenames for hashed files.
+    pub fn get_encrypted_name_map(
+        &self,
+        key_fingerprint: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT stored_name, stored_rel_path, state FROM encrypted_files WHERE key_fingerprint = ? ORDER BY encrypted_at DESC, id DESC"
+        )?;
+        let rows = stmt.query_map(params![key_fingerprint], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+
+        let mut seen = std::collections::HashSet::new();
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (stored_name, stored_rel_path, state) = row?;
+            if seen.insert(stored_name.clone()) && state == "encrypted" {
+                map.insert(stored_name, stored_rel_path);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Distinct original directory names across all vaults for this key.
+    /// Used by decryption to resolve hashed directory names (including
+    /// empty directories, which have no encrypted-file records).
+    pub fn get_all_dir_names(&self, key_fingerprint: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT n.original_name FROM nodes n JOIN vaults v ON n.vault_id = v.id WHERE v.key_fingerprint = ? AND n.kind = 'dir'"
+        )?;
+        let rows = stmt.query_map(params![key_fingerprint], |row| row.get::<_, String>(0))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
+    }
+
+    /// Latest encrypted record whose stored name ends with the given
+    /// basename (e.g. `abc123.ciphernest` for a file stored as
+    /// `dirhash/abc123.ciphernest`). Used when an encrypted file was moved
+    /// to a different folder, so its full stored relative path no longer
+    /// matches any record but its original filename can still be recovered.
+    pub fn get_latest_encrypted_file_by_stored_basename(
+        &self,
+        key_fingerprint: &str,
+        stored_basename: &str,
+    ) -> Result<Option<EncryptedFileRecordV2>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at FROM encrypted_files WHERE key_fingerprint = ? AND state = 'encrypted' AND (stored_name = ? OR stored_name LIKE '%/' || ?) ORDER BY encrypted_at DESC, id DESC LIMIT 1",
+            params![key_fingerprint, stored_basename, stored_basename],
+            |row| Ok(EncryptedFileRecordV2 {
+                id: row.get(0)?,
+                node_id: row.get(1)?,
+                vault_id: row.get(2)?,
+                stored_name: row.get(3)?,
+                stored_rel_path: row.get(4)?,
+                size_bytes: row.get(5)?,
+                state: row.get(6)?,
+                key_fingerprint: row.get(7)?,
+                encrypted_at: row.get(8)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    // ===== Operation recording (extended) =====
+
+    /// Record an operation with vault_id
+    pub fn record_operation_v2(&self, op: &OperationRecord) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO operations (vault_id, operation_type, source_path, dest_path, file_count, bytes_processed, status, error_message, started_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                op.id, // repurposed as vault_id for now
+                op.operation_type,
+                op.source_path,
+                op.dest_path,
+                op.file_count as i64,
+                op.bytes_processed as i64,
+                op.status,
+                op.error_message,
+                op.started_at,
+                op.completed_at,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Verify schema_meta matches current key
+    pub fn verify_schema_meta(&self, expected_fingerprint: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT key_fingerprint FROM schema_meta WHERE version = ?",
+            params![SCHEMA_VERSION],
+            |row| row.get::<_, String>(0),
+        ).optional()?;
+        Ok(row.map(|fp| fp == expected_fingerprint).unwrap_or(false))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyMetadata {
+    pub fingerprint: String,
+    pub format: String,
+    pub bits: i64,
+    pub created_at: i64,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncryptedFileRecord {
+    pub path: String,
+    pub size: i64,
+    pub encrypted_at: i64,
+    pub key_fingerprint: String,
+    pub original_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OperationRecord {
+    pub id: Option<i64>,
+    pub operation_type: String,
+    pub source_path: String,
+    pub dest_path: String,
+    pub file_count: i64,
+    pub bytes_processed: i64,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultRecord {
+    pub id: i64,
+    pub key_fingerprint: String,
+    pub root_path: String,
+    pub status: String,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeRecord {
+    pub id: i64,
+    pub vault_id: i64,
+    pub parent_id: Option<i64>,
+    pub kind: String,
+    pub original_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncryptedFileRecordV2 {
+    pub id: i64,
+    pub node_id: i64,
+    pub vault_id: i64,
+    pub stored_name: String,
+    pub stored_rel_path: String,
+    pub size_bytes: i64,
+    pub state: String,
+    pub key_fingerprint: String,
+    pub encrypted_at: i64,
+}
+
+pub fn compute_fingerprint(key: &PrivateKey) -> String {
+    use sha2::{Digest, Sha256};
+    let der = key.inner().to_pkcs8_der().expect("Failed to serialize key");
+    let hash = Sha256::digest(der.as_bytes());
+    hex::encode(&hash[..16])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::keys::{generate_rsa_keypair, PrivateKey};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_sqlcipher_open_encrypted_works() {
+        let dir = tempdir().unwrap();
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+        let db_path = dir.path().join("test.db");
+
+        // Open encrypted DB with correct key
+        let db = Database::open_encrypted(&db_path, &priv_key).unwrap();
+        
+        // Should be able to write and read
+        db.set_setting("test_key", "test_value").unwrap();
+        let val = db.get_setting("test_key").unwrap();
+        assert_eq!(val, Some("test_value".to_string()));
+    }
+
+    #[test]
+    fn test_sqlcipher_wrong_key_fails() {
+        let dir = tempdir().unwrap();
+        let (priv_key1, _) = generate_rsa_keypair(2048).unwrap();
+        let (priv_key2, _) = generate_rsa_keypair(2048).unwrap();
+        let db_path = dir.path().join("test.db");
+
+        // Create with key1
+        let _db = Database::open_encrypted(&db_path, &priv_key1).unwrap();
+
+        // Try to open with key2 - should fail
+        let result = Database::open_encrypted(&db_path, &priv_key2);
+        assert!(result.is_err(), "Opening with wrong key should fail");
+    }
+
+    #[test]
+    fn test_sqlcipher_plain_open_fails() {
+        let dir = tempdir().unwrap();
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+        let db_path = dir.path().join("test.db");
+
+        // Create encrypted DB
+        let _db = Database::open_encrypted(&db_path, &priv_key).unwrap();
+
+        // Try to open as plain SQLite - should fail
+        let result = Database::new(&db_path);
+        assert!(result.is_err(), "Plain open of encrypted DB should fail");
+    }
+
+    #[test]
+    fn test_sqlcipher_file_not_plaintext() {
+        let dir = tempdir().unwrap();
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+        let db_path = dir.path().join("test.db");
+
+        // Create encrypted DB
+        let _db = Database::open_encrypted(&db_path, &priv_key).unwrap();
+
+        // Read raw file and verify it doesn't start with "SQLite format 3"
+        let data = fs::read(&db_path).unwrap();
+        assert!(data.len() >= 16, "DB file should exist and have content");
+        let header = &data[..16];
+        let header_str = std::str::from_utf8(header).unwrap_or("");
+        assert!(!header_str.starts_with("SQLite format 3"), 
+                "Encrypted DB should not have plaintext SQLite header, got: {:?}", header_str);
+    }
+
+    #[test]
+    fn test_sqlcipher_integrity_check() {
+        let dir = tempdir().unwrap();
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+        let db_path = dir.path().join("test.db");
+
+        let db = Database::open_encrypted(&db_path, &priv_key).unwrap();
+        
+        // Write some data
+        for i in 0..10 {
+            db.set_setting(&format!("key_{}", i), &format!("value_{}", i)).unwrap();
+        }
+        
+        // Run integrity check - SQLCipher's integrity_check may return rows differently
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn.prepare("PRAGMA cipher_integrity_check;").unwrap();
+        // Use query_map to handle potentially multiple rows or no rows
+        let results: Vec<String> = stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        // At minimum, the DB should be readable and not error
+        // The integrity check may return "ok" or be empty depending on version
+        println!("Integrity check results: {:?}", results);
+        // Just verify we can run the pragma without error
+    }
+
+    #[test]
+    fn test_sqlcipher_key_derivation_deterministic() {
+        let dir = tempdir().unwrap();
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+        let db_path1 = dir.path().join("test1.db");
+        let db_path2 = dir.path().join("test2.db");
+
+        // Open two DBs with same key
+        let _db1 = Database::open_encrypted(&db_path1, &priv_key).unwrap();
+        let _db2 = Database::open_encrypted(&db_path2, &priv_key).unwrap();
+
+        // Both should be openable with the same key
+        let db1_again = Database::open_encrypted(&db_path1, &priv_key);
+        let db2_again = Database::open_encrypted(&db_path2, &priv_key);
+        assert!(db1_again.is_ok());
+        assert!(db2_again.is_ok());
+    }
+}

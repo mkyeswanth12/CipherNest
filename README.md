@@ -1,155 +1,228 @@
-# Xyris - Hybrid Encryption CLI/TUI
+# CipherNest — Hybrid Encryption CLI/TUI
 
-A Linux-first secure file and folder encryption tool using **RSA-4096 + AES-256-GCM** hybrid encryption.
-
-## Architecture
-
-- **Rust Core** (`xyris-core/`): Cryptographic operations, key management, file format, session handling
-- **Go Application** (`xyris-app/`): CLI (Cobra) + TUI (Bubble Tea), filesystem operations, user interaction
-- **FFI Boundary**: C-compatible API via cgo
+A Linux-first secure file and folder encryption tool written in Rust, using
+**RSA-4096 + AES-256-GCM hybrid encryption** with streaming support for large
+files and an encrypted metadata database.
 
 ## Features
 
-- 🔐 Hybrid encryption: RSA-OAEP-SHA256 wraps per-file AES-256-GCM keys
-- 📁 Recursive folder encryption/decryption with structure preservation
-- 🖥️ Interactive TUI with file browser, multi-select, progress bars
-- ⌨️ CLI for scripting and automation
-- 🔑 SSH and PEM key format support
-- 🔒 Session-based authentication with idle/absolute timeouts
-- 📊 SQLite metadata tracking (optional)
-- ⚡ Streaming encryption for large files (64KB chunks)
+- 🔐 Hybrid encryption: RSA-OAEP-SHA256 wraps a fresh per-file AES-256-GCM key
+- ⚡ Streaming encryption in 64 KiB chunks with a unique nonce per chunk —
+  constant memory usage, files of any size (tested to 3.4 GB)
+- 📁 Recursive folder encryption that preserves the directory tree while
+  replacing every folder and file name on disk with a hash-based stored name
+- 🗄️ **SQLCipher-encrypted database** tracks vaults, the file tree, and
+  original-name mappings — original filenames exist only inside the encrypted DB
+- 🖥️ Interactive TUI (ratatui) with file browser, original-name display,
+  one-key encrypt/decrypt, and video playback via `mpv`
+- ⌨️ Scriptable CLI with secure passphrase handling (never a CLI argument)
+- 🔒 Session-based unlocking with idle (15 min) and absolute (8 h) timeouts, key zeroization
+
+## 🔐 Encryption Method
+
+CipherNest uses **hybrid (envelope) encryption**: a fresh random AES key per
+file, wrapped with RSA. Files are streamed in 64 KiB chunks, so memory usage
+stays constant regardless of file size.
+
+| Layer | Algorithm |
+|---|---|
+| Key wrapping | **RSA-4096 with OAEP-SHA256** |
+| File encryption | **AES-256-GCM**, authenticated — any tampering fails decryption |
+| Private key at rest | PKCS#8 encrypted with **PBKDF2-HMAC-SHA256 (100,000 iterations) + AES-256-CBC** (OpenSSL-compatible) |
+| Metadata database | **SQLCipher (AES-256)**; key derived via HKDF-SHA256 from the private key (`ciphernest/sqlcipher/v1`) |
+| Filenames | Replaced on disk with hash-based stored names (files *and* folders); originals are kept only inside the encrypted DB |
+
+**Encrypted file format** (`.ciphernest` extension; internal magic `XYRIS01`):
+
+```
+┌────────────────┬─────────────────────────────────────────────────────┐
+│ Magic          │ 7 bytes   "XYRIS01"                                 │
+│ Version        │ 1 byte    0x01                                      │
+│ Wrapped key len│ 2 bytes   big-endian (512 for RSA-4096)             │
+│ Wrapped AES key│ RSA-OAEP-SHA256-encrypted per-file AES key          │
+│ Base nonce     │ 12 bytes, random per file                           │
+│ Ciphertext     │ AES-256-GCM chunks: 64 KiB plaintext → +16 B tag    │
+└────────────────┴─────────────────────────────────────────────────────┘
+```
+
+**Per-chunk nonces:** reusing one AES-GCM nonce across chunks would be
+catastrophic, so chunk *i* derives its nonce from the base nonce by writing
+the chunk counter (little-endian) into bytes 8–12. Every chunk is
+independently authenticated; a single flipped bit anywhere fails decryption.
+
+**Passphrase handling:** passphrases are never accepted as CLI arguments and
+never stored. They are read from an interactive no-echo prompt or
+`--passphrase-stdin`, used to decrypt the private key in memory, and wiped
+(`zeroize`) when the session locks.
+
+## Requirements
+
+- A stable Rust toolchain (`rustup`)
+- Linux (TUI requires a real terminal/TTY)
+- Optional: `mpv` for video playback from the TUI
+
+## Build
+
+```bash
+git clone <this-repository>
+cd CipherNest
+
+# Build the application (pulls in ciphernest-core automatically)
+cargo build --release --manifest-path ciphernest/Cargo.toml
+
+# Binary: ciphernest/target/release/ciphernest
+# Or with make:
+make build && make install   # installs to ~/.local/bin
+```
 
 ## Quick Start
 
-### Prerequisites
-
-- Rust 1.75+ (`rustup`)
-- Go 1.23+
-- `clang` or `gcc` for cgo
-
-### Build
+### 1. Generate a key pair
 
 ```bash
-# Clone and build
-git clone <repo>
-cd xyris
-make all
-
-# Or manually:
-cd xyris-core && cargo build --release
-cd ../xyris-app && CGO_ENABLED=1 go build -o xyris .
+ciphernest keygen
 ```
 
-### Generate Keys
+This creates `keys/ciphernest_rsa_key` (passphrase-encrypted) and
+`keys/ciphernest_rsa_key.pub` in the current directory and asks you to set
+(and confirm) a passphrase interactively.
+
+### 2. Encrypt a folder
+
+Folder encryption is **in-place**: every file and folder name is replaced
+with a hash-based stored name, and the originals are deleted after successful
+encryption. Original names are recoverable from the encrypted database.
 
 ```bash
-# PEM format (default)
-./xyris keygen --bits 4096 --format pem --out ./keys
-
-# SSH format
-./xyris keygen --bits 4096 --format ssh --out ./keys
+ciphernest encrypt /path/to/folder
+ciphernest ls            # list what's in the vault
+ciphernest ls -l         # with sizes, states and stored names
 ```
 
-### CLI Usage
+### 3. Decrypt
 
 ```bash
-# Encrypt a file
-./xyris encrypt secret.txt secret.xyris --key ./keys/xyris_rsa_key --passphrase "your-pass"
+# Decrypt a whole folder in place (restores original names/structure)
+ciphernest decrypt /path/to/folder
 
-# Decrypt a file
-./xyris decrypt secret.xyris secret.txt --key ./keys/xyris_rsa_key --passphrase "your-pass"
-
-# Encrypt a folder recursively
-./xyris encrypt ./Documents ./Documents.xyris --key ./keys/xyris_rsa_key
-
-# Decrypt a folder recursively
-./xyris decrypt ./Documents.xyris ./Documents --key ./keys/xyris_rsa_key
-
-# Check session status
-./xyris status --key ./keys/xyris_rsa_key
+# Decrypt a single file to a specific destination (e.g. for playback)
+ciphernest decrypt /path/to/file.ciphernest /tmp/file.mp4
+mpv /tmp/file.mp4
 ```
 
-### TUI Usage
+### 4. Launch the TUI
 
 ```bash
-# Launch interactive TUI
-./xyris --key ./keys/xyris_rsa_key
+ciphernest               # no arguments = TUI
 ```
 
-**TUI Controls:**
+## CLI Reference
+
+```
+ciphernest                                  Launch TUI (default)
+ciphernest encrypt <SRC> [DST] [--extension EXT]  Encrypt file or folder
+ciphernest decrypt <SRC> [DST] [--extension EXT]  Decrypt file or folder
+ciphernest keygen                           Generate/reset RSA key pair (keys/)
+ciphernest status                           Show session status
+ciphernest ls [PATH] [-l/--long]            List encrypted files from the vault DB
+ciphernest list                             Alias for ls
+
+Global options:
+  -k, --key <PATH>        Path to RSA private key [default: keys/ciphernest_rsa_key]
+  --passphrase-stdin      Read passphrase from stdin (for scripts/pipes)
+  -h, --help              Print help
+  -V, --version           Print version
+```
+
+Notes:
+
+- Folder encryption defaults to **in-place** (`DST` = same folder). Single-file
+  encryption defaults to replacing the extension with `.ciphernest`
+  (`video.mp4` → `video.ciphernest`).
+- `--extension <EXT>` chooses the encrypted-file extension (default
+  `ciphernest`): `--extension vault` stores files as `*.vault`. Decryption
+  detects files by magic bytes, so mixed extensions in one folder work; pass
+  the same extension on decrypt to restore hashed folder names exactly.
+- `ls` reads the SQLCipher database (`<key>.db` next to your private key), so
+  it only lists files recorded by folder operations and single-file
+  encrypt/decrypt. It shows each file once, in its latest state.
+- Legacy folders encrypted by older versions (`.xyris` files / plaintext
+  `.xyris_map`) remain decryptable; no new plaintext map files are written.
+
+## TUI Controls
+
 | Key | Action |
 |-----|--------|
-| `↑`/`↓` / `j`/`k` | Navigate |
-| `Enter` | Enter directory |
-| `Backspace` / `h` | Parent directory |
-| `Space` | Select file |
-| `e` | Encrypt selected |
-| `d` | Decrypt selected |
-| `l` | Lock session |
-| `q` / `Ctrl+C` | Quit |
+| `↑` / `↓` or `k` / `j` | Navigate |
+| `Enter` | Open directory / play video* |
+| `e` | Encrypt selected file |
+| `d` | Decrypt selected file in place |
+| `r` | Refresh |
+| `b` / `Backspace` | Parent directory |
+| `K` | Key manager screen |
+| `s` | Settings screen |
+| `l` | Lock session (return to login) |
+| `q` | Quit |
 
-## File Format (XYRIS01)
+\* Playing an encrypted video decrypts it to a temporary file
+(`$TMPDIR/ciphernest_<original name>`), plays it with `mpv`, and deletes the
+temporary file afterwards. The browser shows **original filenames** for
+encrypted files and folders, resolved from the encrypted database — hashed
+stored names are never displayed.
 
-```
-XYRIS01
-├── Magic (7 bytes): "XYRIS01"
-├── Version (1 byte): 0x01
-├── Wrapped Key Length (2 bytes, big-endian)
-├── Wrapped AES Key (RSA-OAEP-SHA256 encrypted)
-├── Nonce (12 bytes)
-└── AES-GCM Ciphertext + Auth Tag
-```
+## Security Considerations
+
+- Lose the private key or its passphrase and the data is unrecoverable — there is no escrow or recovery backdoor.
+- Keep the `.db` file next to your key safe: it is SQLCipher-encrypted, but it is the only record mapping stored names back to original names for folder vaults.
+- AES-GCM provides authenticated encryption: tampered ciphertext is rejected, never silently decrypted.
+- Memory holding keys is zeroized on lock/drop where the `zeroize` crate is used.
+- Session timeouts are enforced in the core library (15 min idle / 8 h absolute by default).
+- This software is provided as-is; review the code before trusting it with data you cannot afford to lose.
 
 ## Project Structure
 
 ```
-xyris/
-├── xyris-core/           # Rust library
+CipherNest/
+├── ciphernest-core/          # Rust library (FFI-ready)
 │   ├── src/
-│   │   ├── crypto/       # Keys, hybrid, symmetric, formats
-│   │   ├── fs/           # Scanner, operations
-│   │   ├── db/           # SQLite metadata
-│   │   ├── session.rs    # Session management
-│   │   ├── ffi.rs        # C API exports
+│   │   ├── crypto/           # RSA keys, hybrid streaming encryption, formats
+│   │   ├── fs/               # Directory scanner + folder encrypt/decrypt operations
+│   │   ├── db/               # SQLCipher metadata: schema, vaults, nodes, files
+│   │   ├── session.rs        # Unlock/lock, timeouts, database handle
+│   │   ├── ffi.rs            # C-compatible API exports
 │   │   └── lib.rs
-│   ├── Cargo.toml
-│   └── build.rs
-├── xyris-app/            # Go application
-│   ├── main.go
-│   ├── cli/              # Cobra commands
-│   ├── tui/              # Bubble Tea TUI
-│   │   ├── app.go
-│   │   └── screens/
-│   ├── core/             # Go-side session, crypto bindings, fs
-│   └── go.mod
-└── Makefile
+│   └── Cargo.toml
+├── ciphernest/               # Rust application
+│   ├── src/
+│   │   ├── main.rs           # CLI definition (clap), TUI entry point
+│   │   ├── cli.rs            # encrypt/decrypt/keygen/status/ls commands
+│   │   ├── crypto.rs         # Session manager + async operation wrappers
+│   │   └── tui/              # ratatui screens: login, browser, key manager, settings, status
+│   └── Cargo.toml
+├── keys/                     # Default key location (created by keygen)
+├── Makefile
+├── LICENSE-MIT / LICENSE-APACHE
+└── README.md
 ```
-
-## Security Considerations
-
-- Private keys never written to disk unencrypted
-- Passphrases never stored, only held in memory during session
-- AES-GCM provides authenticated encryption (tamper detection)
-- RSA-OAEP-SHA256 for key wrapping
-- Memory zeroization via `zeroize` crate
-- Configurable session timeouts (default: 15min idle, 8hr absolute)
 
 ## Development
 
 ```bash
-# Run Rust tests
-cd xyris-core && cargo test
+# Run core tests (crypto round-trips, SQLCipher open/wrong-key/integrity)
+cargo test --release --manifest-path ciphernest-core/Cargo.toml
 
-# Run Go tests
-cd xyris-app && go test ./...
+# Build everything
+make build
 
-# Development build with debug symbols
-make dev
-
-# Cross-compile for Linux musl
-make cross-linux
+# Install to ~/.local/bin
+make install
 ```
 
 ## License
 
-MIT OR Apache-2.0
+Licensed under either of
+
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.
