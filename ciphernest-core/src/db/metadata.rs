@@ -55,7 +55,14 @@ impl Database {
         okm.zeroize();
 
         let conn = Connection::open(path)?;
-        
+
+        // DB file holds metadata derived from the private key: owner-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+
         // Set the encryption key BEFORE any other operation (including schema creation)
         // Use raw key mode: PRAGMA key = "x'hex'"
         conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key_hex))?;

@@ -16,6 +16,29 @@ fn normalize_extension(raw: &str) -> Result<String> {
     Ok(ext.to_string())
 }
 
+/// Print the per-folder outcome and fail (non-zero exit) if any file failed.
+/// Successfully processed files stay processed; partial success is never
+/// reported as complete success.
+fn report_folder_result(verb: &str, result: &ciphernest::fs::OperationResult) -> Result<()> {
+    println!(
+        "\n{} complete: {}/{} files succeeded ({} failed)",
+        verb,
+        result.processed_files,
+        result.total_files,
+        result.failed_files.len()
+    );
+    for (path, reason) in &result.failed_files {
+        eprintln!("  FAILED {}: {}", path.display(), reason);
+    }
+    anyhow::ensure!(
+        result.failed_files.is_empty(),
+        "{} failed for {} file(s)",
+        verb,
+        result.failed_files.len()
+    );
+    Ok(())
+}
+
 pub async fn run_encrypt(
     key_path: &Path,
     passphrase: Option<String>,
@@ -46,7 +69,7 @@ pub async fn run_encrypt(
     
     // Check if source is a directory
     if src.is_dir() {
-        session.encrypt_folder(&src, &dst, &extension, |current, total, path: &Path| {
+        let result = session.encrypt_folder(&src, &dst, &extension, |current, total, path: &Path| {
             if total > 0 {
                 let pct = (current as f64 / total as f64) * 100.0;
                 print!("\r{}: {:.1}% ({}/{} bytes)", path.file_name().unwrap().to_string_lossy(), pct, current, total);
@@ -56,6 +79,8 @@ pub async fn run_encrypt(
             use std::io::Write;
             std::io::stdout().flush().ok();
         }).await?;
+        report_folder_result("Encryption", &result)?;
+        return Ok(());
     } else {
         session.encrypt_file(&src, &dst, |current, total, path: &Path| {
             if total > 0 {
@@ -131,7 +156,7 @@ pub async fn run_decrypt(
     
     // Check if source is a directory
     if src.is_dir() {
-        session.decrypt_folder(&src, &dst, &extension, |current, total, path: &Path| {
+        let result = session.decrypt_folder(&src, &dst, &extension, |current, total, path: &Path| {
             if total > 0 {
                 let pct = (current as f64 / total as f64) * 100.0;
                 print!("\r{}: {:.1}% ({}/{} bytes)", path.file_name().unwrap().to_string_lossy(), pct, current, total);
@@ -141,6 +166,8 @@ pub async fn run_decrypt(
             use std::io::Write;
             std::io::stdout().flush().ok();
         }).await?;
+        report_folder_result("Decryption", &result)?;
+        return Ok(());
     } else {
         session.decrypt_file(&src, &dst, |current, total, path: &Path| {
             if total > 0 {
@@ -193,7 +220,12 @@ pub async fn run_keygen() -> Result<()> {
     let (priv_key, pub_key) = generate_rsa_keypair(4096)?;
     
     fs::create_dir_all(&key_dir).await?;
-    
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&key_dir, std::fs::Permissions::from_mode(0o700)).await;
+    }
+
     let priv_path = key_dir.join("ciphernest_rsa_key");
     let pub_path = key_dir.join("ciphernest_rsa_key.pub");
     
@@ -350,4 +382,54 @@ async fn get_passphrase_confirm() -> Result<String> {
     // Interactive prompt for confirmation
     rpassword::prompt_password("Confirm passphrase: ")
         .context("Failed to read passphrase confirmation")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ciphernest::fs::OperationResult;
+    use std::path::PathBuf;
+
+    fn result(total: usize, processed: usize, failed: Vec<(PathBuf, String)>) -> OperationResult {
+        OperationResult {
+            total_files: total,
+            processed_files: processed,
+            failed_files: failed,
+            bytes_processed: 0,
+        }
+    }
+
+    #[test]
+    fn report_all_succeeded_is_ok() {
+        assert!(report_folder_result("Decryption", &result(3, 3, vec![])).is_ok());
+    }
+
+    #[test]
+    fn report_partial_failure_is_error() {
+        let r = result(3, 2, vec![(PathBuf::from("bad.ciphernest"), "corrupt".into())]);
+        assert!(report_folder_result("Decryption", &r).is_err());
+    }
+
+    #[test]
+    fn report_all_failed_is_error() {
+        let r = result(2, 0, vec![
+            (PathBuf::from("a.ciphernest"), "x".into()),
+            (PathBuf::from("b.ciphernest"), "y".into()),
+        ]);
+        assert!(report_folder_result("Decryption", &r).is_err());
+    }
+
+    #[test]
+    fn report_empty_folder_is_ok() {
+        assert!(report_folder_result("Decryption", &result(0, 0, vec![])).is_ok());
+    }
+
+    #[test]
+    fn normalize_extension_rules() {
+        assert_eq!(normalize_extension("vault").unwrap(), "vault");
+        assert_eq!(normalize_extension(".vault").unwrap(), "vault");
+        assert!(normalize_extension("").is_err());
+        assert!(normalize_extension("a/b").is_err());
+        assert!(normalize_extension("a b").is_err());
+    }
 }

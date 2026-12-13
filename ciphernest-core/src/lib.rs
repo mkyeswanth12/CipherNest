@@ -77,4 +77,18 @@ mod tests {
         let loaded = PrivateKey::load(&key_path, Some("wrong_passphrase"));
         assert!(loaded.is_err());
     }
+
+    #[test]
+    fn test_weak_rsa_bits_rejected() {
+        assert!(generate_rsa_keypair(1024).is_err());
+        assert!(generate_rsa_keypair(2048).is_ok());
+    }
+
+    #[test]
+    fn test_empty_passphrase_rejected() {
+        let dir = tempdir().unwrap();
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+        let key_path = dir.path().join("key.pem");
+        assert!(save_private_key_pem(&priv_key, &key_path, Some("")).is_err());
+    }
 }

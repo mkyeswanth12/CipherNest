@@ -96,11 +96,17 @@ impl Session {
 
     pub fn private_key(&self) -> Result<PrivateKey> {
         let inner = self.inner.lock().unwrap();
+        if inner.is_expired() {
+            return Err(XyrisError::NotInitialized);
+        }
         inner.private_key.as_ref().cloned().ok_or(XyrisError::NotInitialized)
     }
 
     pub fn public_key(&self) -> Result<PublicKey> {
         let inner = self.inner.lock().unwrap();
+        if inner.is_expired() {
+            return Err(XyrisError::NotInitialized);
+        }
         inner.public_key.as_ref().cloned().ok_or(XyrisError::NotInitialized)
     }
 
@@ -116,6 +122,9 @@ impl Session {
 
     pub fn database(&self) -> Option<Arc<Database>> {
         let inner = self.inner.lock().unwrap();
+        if inner.is_expired() {
+            return None;
+        }
         inner.database.clone()
     }
 
@@ -162,5 +171,32 @@ impl SessionInner {
         } else {
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::keys::{generate_rsa_keypair, save_private_key_pem};
+    use tempfile::tempdir;
+
+    #[test]
+    fn expired_session_hides_keys_and_database() {
+        let dir = tempdir().unwrap();
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+        let key_path = dir.path().join("key.pem");
+        save_private_key_pem(&priv_key, &key_path, Some("correct_passphrase")).unwrap();
+
+        let session = Session::new();
+        session.unlock(&key_path, Some("correct_passphrase")).unwrap();
+        assert!(session.private_key().is_ok());
+        assert!(session.database().is_some());
+
+        // Expire immediately: getters must refuse to hand out key material.
+        session.set_idle_timeout(Duration::ZERO);
+        assert!(!session.is_unlocked());
+        assert!(session.private_key().is_err());
+        assert!(session.public_key().is_err());
+        assert!(session.database().is_none());
     }
 }

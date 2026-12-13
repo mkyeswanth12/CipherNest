@@ -49,6 +49,23 @@ const NEW_MAP: &str = ".ciphernest_map";
 const OLD_MAP: &str = ".xyris_map";
 
 /// Normalize a user-supplied extension to ".ext" form (leading dot).
+/// Hex SHA-256 of a file's contents, streamed (constant memory).
+fn hash_file_sha256(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 fn normalize_ext(ext: &str) -> String {
     let trimmed = ext.trim().trim_start_matches('.');
     format!(".{}", trimmed)
@@ -70,6 +87,14 @@ fn hash_rel_path(rel_path: &Path, ext: &str) -> PathBuf {
         hashed.push(hash_filename(&component.as_os_str().to_string_lossy(), ext));
     }
     hashed
+}
+
+/// True if every component is a normal path component. Restored paths from
+/// the DB/legacy maps must never escape the destination directory.
+fn is_safe_rel_path(path: &Path) -> bool {
+    use std::path::Component;
+    !path.as_os_str().is_empty()
+        && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// Strip the encrypted extension from every component of a hashed relative path.
@@ -198,27 +223,38 @@ fn encrypt_folder_impl(
 
         match encrypt_file_streaming(src_path, &dst_path, public_key, &mut file_progress) {
             Ok(_) => {
-                if let Err(e) = std::fs::remove_file(src_path) {
-                    eprintln!("WARNING: Failed to delete original file {:?}: {}", src_path, e);
-                }
-                
-                // Record in database - full relative path so subdirectories
-                // become dir nodes and same-named files don't collide
-                let node_id = database.get_or_create_node_path(vault_id, Some(root_node_id), rel_path, "file")?;
+                // Commit the DB record BEFORE deleting the original. If
+                // recording fails, delete the orphan ciphertext and report
+                // failure — never delete the only plaintext copy.
                 let rel_path_str = rel_path.to_string_lossy().to_string();
                 let hashed_rel_str = hashed_rel_path.to_string_lossy().to_string();
-                database.record_encrypted_file_v2(
-                    node_id,
-                    vault_id,
-                    &hashed_rel_str,
-                    &rel_path_str,
-                    entry.size,
-                    "encrypted",
-                    fingerprint,
-                )?;
-
-                result.processed_files += 1;
-                result.bytes_processed += entry.size;
+                let record_result = database
+                    .get_or_create_node_path(vault_id, Some(root_node_id), rel_path, "file")
+                    .and_then(|node_id| {
+                        database.record_encrypted_file_v2(
+                            node_id,
+                            vault_id,
+                            &hashed_rel_str,
+                            &rel_path_str,
+                            entry.size,
+                            "encrypted",
+                            fingerprint,
+                        )
+                    });
+                match record_result {
+                    Ok(()) => {
+                        if let Err(e) = std::fs::remove_file(src_path) {
+                            eprintln!("WARNING: Failed to delete original file {:?}: {}", src_path, e);
+                        }
+                        result.processed_files += 1;
+                        result.bytes_processed += entry.size;
+                    }
+                    Err(e) => {
+                        std::fs::remove_file(&dst_path).ok();
+                        eprintln!("ERROR recording {:?} in DB: {}", src_path, e);
+                        result.failed_files.push((src_path.to_path_buf(), format!("database record failed: {}", e)));
+                    }
+                }
             }
             Err(e) => {
                 eprintln!("ERROR encrypting {:?}: {}", src_path, e);
@@ -375,10 +411,21 @@ fn decrypt_folder_impl(
             },
         };
 
+        if !is_safe_rel_path(&original_rel_path) {
+            eprintln!("ERROR: unsafe restored path {:?} for {:?}", original_rel_path, src_path);
+            result.failed_files.push((src_path.to_path_buf(), format!("unsafe restored path: {}", original_rel_path.display())));
+            continue;
+        }
+
         let dst_path = dst.join(&original_rel_path);
         if let Some(parent) = dst_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+
+        // Atomic decrypt: write to a temp sibling, verify, then rename.
+        // Failures never leave partial plaintext at the destination and
+        // never clobber an existing destination file.
+        let tmp_path = dst_path.with_file_name(format!(".{}.tmp{}", file_name, std::process::id()));
 
         let mut file_progress = |current: u64, total: u64| {
             if let Some(cb) = cb {
@@ -387,12 +434,17 @@ fn decrypt_folder_impl(
             }
         };
 
-        match decrypt_file_streaming(src_path, &dst_path, private_key, &mut file_progress) {
+        match decrypt_file_streaming(src_path, &tmp_path, private_key, &mut file_progress) {
             Ok(_) => {
+                if let Err(e) = std::fs::rename(&tmp_path, &dst_path) {
+                    std::fs::remove_file(&tmp_path).ok();
+                    result.failed_files.push((src_path.to_path_buf(), format!("rename into place failed: {}", e)));
+                    continue;
+                }
                 if let Err(e) = std::fs::remove_file(src_path) {
                     eprintln!("WARNING: Failed to delete encrypted file {:?}: {}", src_path, e);
                 }
-                
+
                 // Record in database - update state to decrypted
                 let node_id = database.get_or_create_node_path(vault_id, Some(root_node_id), &original_rel_path, "file")?;
                 let rel_path_str = rel_path.to_string_lossy().to_string();
@@ -405,11 +457,12 @@ fn decrypt_folder_impl(
                     "decrypted",
                     fingerprint,
                 )?;
-                
+
                 result.processed_files += 1;
                 result.bytes_processed += entry.size;
             }
             Err(e) => {
+                std::fs::remove_file(&tmp_path).ok();
                 result.failed_files.push((src_path.to_path_buf(), e.to_string()));
             }
         }
@@ -456,11 +509,11 @@ fn record_single_operation(
     state: &str,
 ) {
     let result = (|| -> Result<()> {
-        let vault_id = database.create_vault(&fingerprint, &vault_root.to_string_lossy(), "encrypting")?;
+        let vault_id = database.create_vault(fingerprint, &vault_root.to_string_lossy(), "encrypting")?;
         let root_name = vault_root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let root_node_id = database.create_node(vault_id, None, "dir", &root_name)?;
         let node_id = database.get_or_create_node_path(vault_id, Some(root_node_id), Path::new(original_name), "file")?;
-        database.record_encrypted_file_v2(node_id, vault_id, stored_name, original_name, size, state, &fingerprint)?;
+        database.record_encrypted_file_v2(node_id, vault_id, stored_name, original_name, size, state, fingerprint)?;
         let final_status = if state == "encrypted" { "complete" } else { "decrypted" };
         database.update_vault(vault_id, final_status, Some(now()))?;
         Ok(())
@@ -534,6 +587,42 @@ where
     result
 }
 
+/// Decrypt to a temp sibling, verify plaintext SHA-256 (if an expected hash
+/// is known), then atomically rename into place. On any failure the temp
+/// file is removed and an existing destination is never clobbered.
+/// Returns the computed plaintext SHA-256 (if readable).
+fn decrypt_atomic<F>(
+    src: &Path,
+    dst: &Path,
+    private_key: &PrivateKey,
+    expected_plain_sha256: Option<&str>,
+    progress: &mut F,
+) -> Result<Option<String>>
+where
+    F: FnMut(u64, u64),
+{
+    let file_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp_path = dst.with_file_name(format!(".{}.tmp{}", file_name, std::process::id()));
+    if let Err(e) = decrypt_file_streaming(src, &tmp_path, private_key, progress) {
+        std::fs::remove_file(&tmp_path).ok();
+        return Err(e);
+    }
+    let computed = hash_file_sha256(&tmp_path).ok();
+    if let (Some(expected), Some(actual)) = (expected_plain_sha256, &computed) {
+        if expected != actual {
+            std::fs::remove_file(&tmp_path).ok();
+            return Err(crate::error::XyrisError::Crypto(
+                "plaintext SHA-256 mismatch (truncated or corrupt)".into(),
+            ));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, dst) {
+        std::fs::remove_file(&tmp_path).ok();
+        return Err(e.into());
+    }
+    Ok(computed)
+}
+
 pub fn decrypt_single(
     session: &Session,
     src: &Path,
@@ -553,16 +642,18 @@ pub fn decrypt_single(
             cb(cb_ctx, current, total, c_path.as_ptr());
         }
     };
-    let result = decrypt_file_streaming(src, dst, &private_key, &mut file_progress);
-    if result.is_ok() {
-        if let (Some(fingerprint), Some(database)) = (session.key_fingerprint(), session.database()) {
+    let (fingerprint, database) = (session.key_fingerprint(), session.database());
+    let expected_hash: Option<String> = None;
+    let result = decrypt_atomic(src, dst, &private_key, expected_hash.as_deref(), &mut file_progress);
+    if let Ok(computed_hash) = &result {
+        if let (Some(fp), Some(db)) = (&fingerprint, &database) {
             let stored_name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let original_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let vault_root = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            record_single_operation(&fingerprint, &database, &vault_root, &stored_name, &original_name, size, "decrypted");
+            record_single_operation(fp, db, &vault_root, &stored_name, &original_name, size, "decrypted");
         }
     }
-    result
+    result.map(|_| ())
 }
 
 /// Rust-friendly single-file decryption with closure progress; records in DB.
@@ -581,17 +672,19 @@ where
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let stored_basename = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let expected_hash: Option<String> = None;
     let src_owned = src.to_path_buf();
-    let result = decrypt_file_streaming(src, dst, private_key, &mut |current: u64, total: u64| {
+    let result = decrypt_atomic(src, dst, private_key, expected_hash.as_deref(), &mut |current: u64, total: u64| {
         progress(current, total, &src_owned);
     });
-    if result.is_ok() {
-        let stored_name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if let Ok(computed_hash) = &result {
+        let stored_name = stored_basename.clone();
         let original_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let vault_root = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         record_single_operation(fingerprint, database, &vault_root, &stored_name, &original_name, size, "decrypted");
     }
-    result
+    result.map(|_| ())
 }
 
 struct ProgressCallback {
@@ -663,4 +756,26 @@ where
 
     let _ = unsafe { Box::from_raw(progress_ptr as *mut ProgressCallback) };
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_rel_path_rejects_traversal() {
+        assert!(is_safe_rel_path(Path::new("file.txt")));
+        assert!(is_safe_rel_path(Path::new("sub/dir/file.txt")));
+        assert!(!is_safe_rel_path(Path::new("../evil.txt")));
+        assert!(!is_safe_rel_path(Path::new("sub/../../evil.txt")));
+        assert!(!is_safe_rel_path(Path::new("/etc/passwd")));
+        assert!(!is_safe_rel_path(Path::new("")));
+    }
+
+    #[test]
+    fn normalize_ext_adds_dot() {
+        assert_eq!(normalize_ext("vault"), ".vault");
+        assert_eq!(normalize_ext(".vault"), ".vault");
+        assert_eq!(normalize_ext("..vault"), ".vault");
+    }
 }

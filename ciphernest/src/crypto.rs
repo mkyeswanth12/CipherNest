@@ -52,11 +52,11 @@ pub trait SessionExt {
     where
         F: FnMut(u64, u64, &Path) + Send + 'static;
 
-    async fn encrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<()>
+    async fn encrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<ciphernest::fs::OperationResult>
     where
         F: FnMut(u64, u64, &Path) + Send + 'static;
     
-    async fn decrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<()>
+    async fn decrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<ciphernest::fs::OperationResult>
     where
         F: FnMut(u64, u64, &Path) + Send + 'static;
 }
@@ -120,7 +120,7 @@ impl SessionExt for Session {
         Ok(())
     }
 
-    async fn encrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<()>
+    async fn encrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<ciphernest::fs::OperationResult>
     where
         F: FnMut(u64, u64, &Path) + Send + 'static,
     {
@@ -136,15 +136,15 @@ impl SessionExt for Session {
         let fingerprint = self.key_fingerprint().context("No key fingerprint")?;
         let database = self.database().context("Database not available")?;
 
-        task::spawn_blocking(move || {
+        let result = task::spawn_blocking(move || {
             let cancel = Arc::new(AtomicBool::new(false));
             encrypt_folder_rust(&public_key, &fingerprint, &database, &src, &dst, &ext, progress, Some(cancel))
         }).await??;
-        
-        Ok(())
+
+        Ok(result)
     }
 
-    async fn decrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<()>
+    async fn decrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<ciphernest::fs::OperationResult>
     where
         F: FnMut(u64, u64, &Path) + Send + 'static,
     {
@@ -160,11 +160,11 @@ impl SessionExt for Session {
         let fingerprint = self.key_fingerprint().context("No key fingerprint")?;
         let database = self.database().context("Database not available")?;
 
-        task::spawn_blocking(move || {
+        let result = task::spawn_blocking(move || {
             let cancel = Arc::new(AtomicBool::new(false));
             decrypt_folder_rust(&private_key, &fingerprint, &database, &src, &dst, &ext, progress, Some(cancel))
         }).await??;
-        
-        Ok(())
+
+        Ok(result)
     }
 }

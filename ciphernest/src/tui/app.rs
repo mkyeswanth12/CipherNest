@@ -131,6 +131,13 @@ impl App {
             }
         }
 
+        // After video playback the alternate screen was re-entered and
+        // ratatui's buffer diff is stale: force a full redraw.
+        if self.browser_screen.needs_redraw {
+            self.browser_screen.needs_redraw = false;
+            self.terminal.clear()?;
+        }
+
         Ok(())
     }
 

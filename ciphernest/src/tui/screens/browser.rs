@@ -39,6 +39,10 @@ pub struct BrowserScreen {
     dir_name_map: HashMap<String, String>,
     error_msg: Option<String>,
     status_msg: Option<String>,
+    /// Set when playback suspends/resumes the TUI: the app must force a
+    /// full redraw (ratatui's buffer diff assumes the old frame is still
+    /// on screen after re-entering the alternate screen).
+    pub needs_redraw: bool,
 }
 
 impl BrowserScreen {
@@ -54,6 +58,7 @@ impl BrowserScreen {
             dir_name_map: HashMap::new(),
             error_msg: None,
             status_msg: None,
+            needs_redraw: false,
         };
         // Load entries immediately
         browser.refresh_sync();
@@ -175,7 +180,9 @@ impl BrowserScreen {
                 return Ok(Some(Screen::Settings));
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
-                return Ok(Some(Screen::Login)); // Lock
+                // Genuinely lock: drop keys/DB, not just change screen
+                self.session_mgr.lock().unwrap().lock();
+                return Ok(Some(Screen::Login));
             }
             KeyCode::Char('q') | KeyCode::Char('Q') => {
                 return Ok(None); // Quit from main
@@ -392,7 +399,8 @@ impl BrowserScreen {
         if entry.is_encrypted {
             self.decrypt_and_play(idx).await?;
         } else if entry.is_video {
-            self.play_video(&entry.path).await?;
+            let path = entry.path.clone();
+            self.play_video(&path).await?;
         }
 
         Ok(())
@@ -404,7 +412,7 @@ impl BrowserScreen {
         // display_name already holds the original filename (resolved from DB)
         let original_name = entry.display_name.clone();
 
-        let temp_file = std::env::temp_dir().join(format!("ciphernest_{}", original_name));
+        let temp_file = make_temp_playback_path(&original_name)?;
         
         // Show decrypting status
         self.status_msg = Some(format!("Decrypting: {}...", original_name));
@@ -438,20 +446,23 @@ impl BrowserScreen {
         Ok(())
     }
 
-    async fn play_video(&self, path: &Path) -> Result<()> {
+    async fn play_video(&mut self, path: &Path) -> Result<()> {
         // Suspend TUI: leave alternate screen, disable raw mode
         crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
         crossterm::terminal::disable_raw_mode()?;
-        
+
         // Run mpv
         let status = std::process::Command::new("mpv")
             .arg(path)
             .status();
-        
+
         // Resume TUI: enable raw mode, enter alternate screen
         crossterm::terminal::enable_raw_mode()?;
         crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
-        
+        // The alternate screen was left and re-entered: ratatui's buffer
+        // diff no longer matches the terminal, force a full redraw.
+        self.needs_redraw = true;
+
         status?;
         Ok(())
     }
@@ -549,4 +560,40 @@ impl BrowserScreen {
         let result = hasher.finalize();
         hex::encode(result)[..16].to_string()
     }
+}
+
+/// Create a fresh, exclusively-owned temp file for decrypted playback:
+/// unpredictable name (time + pid), O_EXCL, 0600 on Unix. The caller
+/// decrypts into it (truncate) and deletes it after playback.
+fn make_temp_playback_path(original_name: &str) -> Result<PathBuf> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let safe_name: String = Path::new(original_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "video".to_string());
+    for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = std::env::temp_dir().join(format!(
+            "ciphernest_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            safe_name
+        ));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(_file) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(anyhow::anyhow!("could not create temp playback file"))
 }

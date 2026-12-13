@@ -112,7 +112,19 @@ impl PublicKey {
     }
 }
 
+/// PBKDF2 iteration count for new passphrase-encrypted private keys.
+/// Matches current OWASP guidance for PBKDF2-HMAC-SHA256. Existing keys
+/// embed their own iteration count in the PKCS#8 parameters and remain readable.
+pub const PBKDF2_ITERATIONS: u32 = 600_000;
+pub const MIN_RSA_BITS: usize = 2048;
+
 pub fn generate_rsa_keypair(bits: usize) -> Result<(PrivateKey, PublicKey)> {
+    if bits < MIN_RSA_BITS {
+        return Err(XyrisError::InvalidArgument(format!(
+            "RSA key size {} bits is below the minimum of {} bits",
+            bits, MIN_RSA_BITS
+        )));
+    }
     let mut rng = rand::rngs::OsRng;
     let private_key = RsaPrivateKey::new(&mut rng, bits)?;
     let public_key = RsaPublicKey::from(&private_key);
@@ -132,6 +144,14 @@ pub fn save_private_key_pem(
     let pk_info = PrivateKeyInfo::try_from(der.as_bytes())
         .map_err(|e| XyrisError::KeyParsing(e.to_string()))?;
 
+    if let Some(pass) = passphrase {
+        if pass.is_empty() {
+            return Err(XyrisError::InvalidArgument(
+                "Passphrase must not be empty when encrypting the private key".into(),
+            ));
+        }
+    }
+
     // Save encrypted or unencrypted PKCS#8 PEM
     let pem: String = if let Some(pass) = passphrase {
         // Encrypt with passphrase using PBKDF2 + AES-256-CBC (compatible with OpenSSL)
@@ -141,7 +161,7 @@ pub fn save_private_key_pem(
         rand::rngs::OsRng.fill_bytes(&mut iv);
         
         let pbes2_params = pkcs5::pbes2::Parameters::pbkdf2_sha256_aes256cbc(
-            100_000,
+            PBKDF2_ITERATIONS,
             &salt,
             &iv,
         ).map_err(|e| XyrisError::KeyParsing(e.to_string()))?;
@@ -159,6 +179,12 @@ pub fn save_private_key_pem(
         pem_str.to_string()
     };
     fs::write(path, pem)?;
+    // Private key file: owner-only access on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
     Ok(())
 }
 

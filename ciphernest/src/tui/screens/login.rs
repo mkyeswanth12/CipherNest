@@ -196,7 +196,13 @@ impl LoginScreen {
         }
 
         let mut mgr = self.session_mgr.lock().unwrap();
-        if let Err(e) = mgr.unlock(&key_path, &self.passphrase).await {
+        let unlock_result = mgr.unlock(&key_path, &self.passphrase).await;
+        drop(mgr);
+        // Clear the passphrase buffer after every attempt (best effort:
+        // String::clear does not wipe all previous heap copies).
+        self.passphrase.clear();
+        self.passphrase.shrink_to_fit();
+        if let Err(e) = unlock_result {
             self.error_msg = Some(e.to_string());
             return Ok(None);
         }
