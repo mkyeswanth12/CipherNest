@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS nodes (
 );
 
 -- Encrypted files: maps node to stored encrypted file
+-- plain_sha256: hex SHA-256 of plaintext at encryption time (NULL on legacy
+-- rows). Used to detect truncation/corruption on decrypt; it is corruption
+-- detection only, not authentication (the DB itself is SQLCipher-encrypted).
 CREATE TABLE IF NOT EXISTS encrypted_files (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     node_id INTEGER NOT NULL UNIQUE REFERENCES nodes(id) ON DELETE CASCADE,
@@ -47,6 +50,7 @@ CREATE TABLE IF NOT EXISTS encrypted_files (
     state TEXT NOT NULL CHECK(state IN ('pending','encrypted','decrypted','failed')),
     key_fingerprint TEXT NOT NULL,
     encrypted_at INTEGER NOT NULL,
+    plain_sha256 TEXT,
     UNIQUE(vault_id, stored_rel_path)
 );
 

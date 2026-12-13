@@ -153,7 +153,7 @@ pub extern "C" fn xyris_encrypt_file(
 
     let inner = session.inner.lock().unwrap();
 
-    let cb_opt = if use_progress != 0 { Some(cb) } else { None };
+    let cb_opt = if use_progress != 0 && (cb as usize != 0) { Some(cb) } else { None };
 
     match encrypt_single(&inner, Path::new(src_str), Path::new(dst_str), cb_opt, cb_ctx) {
         Ok(_) => XyrisErrorCode::Success,
@@ -185,7 +185,7 @@ pub extern "C" fn xyris_decrypt_file(
 
     let inner = session.inner.lock().unwrap();
 
-    let cb_opt = if use_progress != 0 { Some(cb) } else { None };
+    let cb_opt = if use_progress != 0 && (cb as usize != 0) { Some(cb) } else { None };
 
     match decrypt_single(&inner, Path::new(src_str), Path::new(dst_str), cb_opt, cb_ctx) {
         Ok(_) => XyrisErrorCode::Success,
@@ -342,22 +342,9 @@ pub extern "C" fn xyris_is_encrypted_file(path: *const c_char) -> c_int {
 }
 
 // Database
-#[no_mangle]
-pub extern "C" fn xyris_db_open(path: *const c_char) -> *mut XyrisDatabase {
-    if path.is_null() {
-        return ptr::null_mut();
-    }
-    let path_str = unsafe { CStr::from_ptr(path) }.to_str();
-    match path_str {
-        Ok(p) => {
-            match Database::new(Path::new(p)) {
-                Ok(db) => Box::into_raw(Box::new(XyrisDatabase { inner: db })),
-                Err(_) => ptr::null_mut(),
-            }
-        }
-        _ => ptr::null_mut(),
-    }
-}
+// NOTE: there is deliberately no xyris_db_open export: Database::new opens a
+// plaintext SQLite file. The only supported way to open the metadata DB is
+// through an unlocked Session (SQLCipher, key derived from the private key).
 
 #[no_mangle]
 pub extern "C" fn xyris_db_close(db: *mut XyrisDatabase) {

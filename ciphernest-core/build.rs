@@ -66,8 +66,7 @@ XyrisErrorCode xyris_keygen_rsa(uint32_t bits, const char* format, const char* o
 // Utilities
 int xyris_is_encrypted_file(const char* path);
 
-// Database
-XyrisDatabase* xyris_db_open(const char* path);
+// Database (no open export: DB access goes through an unlocked Session only)
 void xyris_db_close(XyrisDatabase* db);
 
 // Memory management

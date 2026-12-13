@@ -16,11 +16,9 @@ aes-gcm = { version = "0.10", features = ["aes"] }
 sha2 = "0.10"
 rand = { version = "0.8", features = ["std"] }
 zeroize = { version = "1.7", features = ["zeroize_derive"] }
-subtle = "2.5"
 
 # Key parsing
 pem = "2.0"
-x509-parser = "0.16"
 pkcs8 = { version = "0.10", features = ["pem", "std", "encryption", "alloc"] }
 pkcs5 = { version = "0.7", features = ["alloc", "pbes2"] }
 # ssh-key = { version = "0.4", features = ["rsa", "encryption", "ed25519"] }
@@ -28,7 +26,6 @@ pkcs5 = { version = "0.7", features = ["alloc", "pbes2"] }
 # Utilities
 anyhow = "1.0"
 thiserror = "1.0"
-bitflags = "2.5"
 hex = "0.4"
 base64 = { version = "0.21", features = ["std"] }
 serde = { version = "1.0", features = ["derive"] }

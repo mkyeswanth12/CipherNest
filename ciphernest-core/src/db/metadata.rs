@@ -13,9 +13,23 @@ pub struct Database {
 }
 
 impl Database {
+    /// Additive migration: older DBs lack encrypted_files.plain_sha256.
+    fn migrate_plain_sha256_column(conn: &Connection) -> Result<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(encrypted_files)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !cols.iter().any(|c| c == "plain_sha256") {
+            conn.execute("ALTER TABLE encrypted_files ADD COLUMN plain_sha256 TEXT", [])?;
+        }
+        Ok(())
+    }
+
     pub fn new(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate_plain_sha256_column(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -24,6 +38,7 @@ impl Database {
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate_plain_sha256_column(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -81,6 +96,7 @@ impl Database {
 
         // Now safe to create schema
         conn.execute_batch(SCHEMA)?;
+        Self::migrate_plain_sha256_column(&conn)?;
 
         // Initialize schema_meta with version and key fingerprint
         let conn_lock = conn;
@@ -422,11 +438,12 @@ impl Database {
         size_bytes: u64,
         state: &str,
         key_fingerprint: &str,
+        plain_sha256: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO encrypted_files (node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            params![node_id, vault_id, stored_name, stored_rel_path, size_bytes as i64, state, key_fingerprint, Self::now()],
+            "INSERT INTO encrypted_files (node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at, plain_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![node_id, vault_id, stored_name, stored_rel_path, size_bytes as i64, state, key_fingerprint, Self::now(), plain_sha256],
         )?;
         Ok(())
     }
@@ -445,7 +462,7 @@ impl Database {
     pub fn get_encrypted_file_by_node(&self, node_id: i64) -> Result<Option<EncryptedFileRecordV2>> {
         let conn = self.conn.lock().unwrap();
         let row = conn.query_row(
-            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at FROM encrypted_files WHERE node_id = ?",
+            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at, plain_sha256 FROM encrypted_files WHERE node_id = ?",
             params![node_id],
             |row| Ok(EncryptedFileRecordV2 {
                 id: row.get(0)?,
@@ -457,6 +474,7 @@ impl Database {
                 state: row.get(6)?,
                 key_fingerprint: row.get(7)?,
                 encrypted_at: row.get(8)?,
+                plain_sha256: row.get(9)?,
             }),
         ).optional()?;
         Ok(row)
@@ -466,7 +484,7 @@ impl Database {
     pub fn get_encrypted_files_by_vault(&self, vault_id: i64) -> Result<Vec<EncryptedFileRecordV2>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at FROM encrypted_files WHERE vault_id = ?"
+            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at, plain_sha256 FROM encrypted_files WHERE vault_id = ?"
         )?;
         let rows = stmt.query_map(params![vault_id], |row| Ok(EncryptedFileRecordV2 {
             id: row.get(0)?,
@@ -478,6 +496,7 @@ impl Database {
             state: row.get(6)?,
             key_fingerprint: row.get(7)?,
             encrypted_at: row.get(8)?,
+            plain_sha256: row.get(9)?,
         }))?;
 
         let mut files = Vec::new();
@@ -497,7 +516,7 @@ impl Database {
     ) -> Result<Option<EncryptedFileRecordV2>> {
         let conn = self.conn.lock().unwrap();
         let row = conn.query_row(
-            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at FROM encrypted_files WHERE key_fingerprint = ? AND stored_name = ? AND state = 'encrypted' ORDER BY encrypted_at DESC, id DESC LIMIT 1",
+            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at, plain_sha256 FROM encrypted_files WHERE key_fingerprint = ? AND stored_name = ? AND state = 'encrypted' ORDER BY encrypted_at DESC, id DESC LIMIT 1",
             params![key_fingerprint, stored_name],
             |row| Ok(EncryptedFileRecordV2 {
                 id: row.get(0)?,
@@ -509,6 +528,7 @@ impl Database {
                 state: row.get(6)?,
                 key_fingerprint: row.get(7)?,
                 encrypted_at: row.get(8)?,
+                plain_sha256: row.get(9)?,
             }),
         ).optional()?;
         Ok(row)
@@ -572,7 +592,7 @@ impl Database {
     ) -> Result<Option<EncryptedFileRecordV2>> {
         let conn = self.conn.lock().unwrap();
         let row = conn.query_row(
-            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at FROM encrypted_files WHERE key_fingerprint = ? AND state = 'encrypted' AND (stored_name = ? OR stored_name LIKE '%/' || ?) ORDER BY encrypted_at DESC, id DESC LIMIT 1",
+            "SELECT id, node_id, vault_id, stored_name, stored_rel_path, size_bytes, state, key_fingerprint, encrypted_at, plain_sha256 FROM encrypted_files WHERE key_fingerprint = ? AND state = 'encrypted' AND (stored_name = ? OR stored_name LIKE '%/' || ?) ORDER BY encrypted_at DESC, id DESC LIMIT 1",
             params![key_fingerprint, stored_basename, stored_basename],
             |row| Ok(EncryptedFileRecordV2 {
                 id: row.get(0)?,
@@ -584,6 +604,7 @@ impl Database {
                 state: row.get(6)?,
                 key_fingerprint: row.get(7)?,
                 encrypted_at: row.get(8)?,
+                plain_sha256: row.get(9)?,
             }),
         ).optional()?;
         Ok(row)
@@ -686,6 +707,8 @@ pub struct EncryptedFileRecordV2 {
     pub state: String,
     pub key_fingerprint: String,
     pub encrypted_at: i64,
+    /// Hex SHA-256 of the plaintext at encryption time (None on legacy rows).
+    pub plain_sha256: Option<String>,
 }
 
 pub fn compute_fingerprint(key: &PrivateKey) -> String {
