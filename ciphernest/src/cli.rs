@@ -3,23 +3,38 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use tokio::fs;
 
+/// Validate/normalize a user-supplied extension: returns it without the
+/// leading dot. Rejects empty values, path separators, and whitespace.
+fn normalize_extension(raw: &str) -> Result<String> {
+    let ext = raw.trim().trim_start_matches('.');
+    anyhow::ensure!(!ext.is_empty(), "Invalid extension: must not be empty");
+    anyhow::ensure!(
+        !ext.contains('/') && !ext.contains('\\') && !ext.chars().any(char::is_whitespace),
+        "Invalid extension '{}': must not contain path separators or whitespace",
+        raw
+    );
+    Ok(ext.to_string())
+}
+
 pub async fn run_encrypt(
     key_path: &Path,
     passphrase: Option<String>,
     source: std::path::PathBuf,
     destination: Option<std::path::PathBuf>,
+    extension: &str,
 ) -> Result<()> {
+    let extension = normalize_extension(extension)?;
     let passphrase = get_passphrase(passphrase).await?;
-    
+
     let mut session_mgr = SessionManager::new();
     session_mgr.unlock(key_path, &passphrase).await?;
-    
+
     let src = source;
     let dst = destination.unwrap_or_else(|| {
         if src.is_dir() {
             src.clone()
         } else {
-            src.with_extension("ciphernest")
+            src.with_extension(&extension)
         }
     });
 
@@ -31,7 +46,7 @@ pub async fn run_encrypt(
     
     // Check if source is a directory
     if src.is_dir() {
-        session.encrypt_folder(&src, &dst, |current, total, path: &Path| {
+        session.encrypt_folder(&src, &dst, &extension, |current, total, path: &Path| {
             if total > 0 {
                 let pct = (current as f64 / total as f64) * 100.0;
                 print!("\r{}: {:.1}% ({}/{} bytes)", path.file_name().unwrap().to_string_lossy(), pct, current, total);
@@ -63,24 +78,60 @@ pub async fn run_decrypt(
     passphrase: Option<String>,
     source: std::path::PathBuf,
     destination: Option<std::path::PathBuf>,
+    extension: &str,
 ) -> Result<()> {
+    let extension = normalize_extension(extension)?;
     let passphrase = get_passphrase(passphrase).await?;
     
     let mut session_mgr = SessionManager::new();
     session_mgr.unlock(key_path, &passphrase).await?;
     
     let src = source;
-    let dst = destination.unwrap_or_else(|| src.clone());
 
     println!("Decrypting: {}", src.display());
-    
+
     let session_arc = session_mgr.get_session();
     let session_guard = session_arc.lock().unwrap();
     let session = session_guard.as_ref().context("Session not available")?;
+
+    // Default destination: folders decrypt in place; single files decrypt
+    // to their original filename (from the DB, so moved files still recover
+    // their name), falling back to stripping the encrypted extension.
+    let dst = match destination {
+        Some(d) => d,
+        None if src.is_dir() => src.clone(),
+        None => {
+            let parent = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let stored_basename = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let original_basename = session
+                .database()
+                .zip(session.key_fingerprint())
+                .and_then(|(db, fp)| {
+                    db.get_latest_encrypted_file_by_stored_basename(&fp, &stored_basename)
+                        .ok()
+                        .flatten()
+                        .and_then(|rec| {
+                            Path::new(&rec.stored_rel_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                        })
+                })
+                .unwrap_or_else(|| {
+                    let ext_suffix = format!(".{}", extension);
+                    stored_basename
+                        .strip_suffix(&ext_suffix)
+                        .or_else(|| stored_basename.strip_suffix(".ciphernest"))
+                        .or_else(|| stored_basename.strip_suffix(".xyris"))
+                        .unwrap_or(&stored_basename)
+                        .to_string()
+                });
+            parent.join(original_basename)
+        }
+    };
     
     // Check if source is a directory
     if src.is_dir() {
-        session.decrypt_folder(&src, &dst, |current, total, path: &Path| {
+        session.decrypt_folder(&src, &dst, &extension, |current, total, path: &Path| {
             if total > 0 {
                 let pct = (current as f64 / total as f64) * 100.0;
                 print!("\r{}: {:.1}% ({}/{} bytes)", path.file_name().unwrap().to_string_lossy(), pct, current, total);
@@ -174,6 +225,82 @@ pub async fn run_status(
         println!("Session: LOCKED");
     }
     
+    Ok(())
+}
+
+pub async fn run_list(
+    key_path: &Path,
+    passphrase: Option<String>,
+    path_filter: Option<PathBuf>,
+    long: bool,
+) -> Result<()> {
+    let passphrase = get_passphrase(passphrase).await?;
+
+    let mut session_mgr = SessionManager::new();
+    session_mgr.unlock(key_path, &passphrase).await?;
+
+    let session_arc = session_mgr.get_session();
+    let session_guard = session_arc.lock().unwrap();
+    let session = session_guard.as_ref().context("Session not available")?;
+
+    let fingerprint = session.key_fingerprint().context("No key fingerprint")?;
+    let db = session.database().context("Database not available")?;
+
+    // Vaults come back newest first. Encrypt and decrypt operations each
+    // create a vault, so the same stored file can appear in several vaults.
+    // Keep only the latest record per (vault root, stored_name), then show
+    // only files whose latest state is still "encrypted".
+    let vaults = db.get_recent_vaults(&fingerprint, 100)?;
+    let mut latest: std::collections::HashMap<(String, String), _> = std::collections::HashMap::new();
+    let mut vault_root: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+
+    for vault in &vaults {
+        if let Some(filter) = &path_filter {
+            let filter_str = filter.to_string_lossy();
+            let filter_trimmed = filter_str.trim_end_matches('/');
+            if vault.root_path.trim_end_matches('/') != filter_trimmed {
+                continue;
+            }
+        }
+        vault_root.insert(vault.id, vault.root_path.clone());
+        for file in db.get_encrypted_files_by_vault(vault.id)? {
+            latest
+                .entry((vault.root_path.clone(), file.stored_name.clone()))
+                .or_insert(file);
+        }
+    }
+
+    // Reconcile with disk: skip records whose stored file was deleted
+    // after encryption (they can never be decrypted again).
+    let mut files: Vec<_> = latest
+        .into_values()
+        .filter(|f| f.state == "encrypted")
+        .filter(|f| {
+            match vault_root.get(&f.vault_id) {
+                Some(root) if !root.is_empty() => Path::new(root).join(&f.stored_name).exists(),
+                _ => true, // unknown root: don't hide the record
+            }
+        })
+        .collect();
+
+    if files.is_empty() {
+        println!("No encrypted files found.");
+        return Ok(());
+    }
+    files.sort_by(|a, b| a.stored_rel_path.cmp(&b.stored_rel_path));
+
+    println!("Encrypted files ({}):", files.len());
+    for file in &files {
+        if long {
+            let root = vault_root.get(&file.vault_id).map(|s| s.as_str()).unwrap_or("");
+            println!(
+                "  {}  ({} bytes)  [{}]  stored: {}  vault: {}",
+                file.stored_rel_path, file.size_bytes, file.state, file.stored_name, root
+            );
+        } else {
+            println!("  {}", file.stored_rel_path);
+        }
+    }
     Ok(())
 }
 

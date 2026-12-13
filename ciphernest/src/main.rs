@@ -5,7 +5,7 @@ mod cli;
 mod crypto;
 mod tui;
 
-use cli::{run_encrypt, run_decrypt, run_keygen, run_status};
+use cli::{run_encrypt, run_decrypt, run_keygen, run_list, run_status};
 use tui::run_tui;
 
 #[derive(Parser)]
@@ -33,6 +33,9 @@ enum Commands {
         source: PathBuf,
         /// Destination (optional, defaults to source.ciphernest for files, source for folders)
         destination: Option<PathBuf>,
+        /// Extension for encrypted files/folders (default: ciphernest)
+        #[arg(long, default_value = "ciphernest")]
+        extension: String,
     },
     /// Decrypt a file or folder
     Decrypt {
@@ -40,11 +43,23 @@ enum Commands {
         source: PathBuf,
         /// Destination (optional, defaults to original name for files, source for folders)
         destination: Option<PathBuf>,
+        /// Extension of the encrypted files (default: ciphernest)
+        #[arg(long, default_value = "ciphernest")]
+        extension: String,
     },
     /// Generate/reset RSA key pair at default location
     Keygen,
     /// Show session status
     Status,
+    /// List encrypted files recorded in the vault database
+    #[command(alias = "ls")]
+    List {
+        /// Only list files for this vault root path (default: all vaults)
+        path: Option<PathBuf>,
+        /// Show size, state and stored name for each file
+        #[arg(short, long)]
+        long: bool,
+    },
 }
 
 fn default_key_path() -> String {
@@ -63,10 +78,11 @@ fn print_help() {
     println!("    ciphernest <COMMAND> [ARGS]   Run CLI command");
     println!();
     println!("COMMANDS:");
-    println!("    encrypt <SRC> [DST]    Encrypt file or folder");
-    println!("    decrypt <SRC> [DST]    Decrypt file or folder");
+    println!("    encrypt <SRC> [DST] [--extension EXT]  Encrypt file or folder");
+    println!("    decrypt <SRC> [DST] [--extension EXT]  Decrypt file or folder");
     println!("    keygen               Generate/reset RSA key pair at default location");
     println!("    status               Show session status");
+    println!("    ls [PATH] [-l]       List encrypted files in the vault database");
     println!();
     println!("GLOBAL OPTIONS:");
     println!("    -k, --key <PATH>          Path to RSA private key [default: ~/.ciphernest/keys/ciphernest_rsa_key]");
@@ -96,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
     // Check if no command given (only global flags or no args) -> launch TUI
     // A command is a subcommand like encrypt, decrypt, keygen, status
     let has_command = args.iter().skip(1).any(|a| {
-        !a.starts_with('-') && matches!(a.as_str(), "encrypt" | "decrypt" | "keygen" | "status")
+        !a.starts_with('-') && matches!(a.as_str(), "encrypt" | "decrypt" | "keygen" | "status" | "ls" | "list")
     });
     
     if !has_command {
@@ -135,13 +151,14 @@ async fn main() -> anyhow::Result<()> {
     let key_path = PathBuf::from(cli.key);
     
     match cli.command.unwrap() {
-        Commands::Encrypt { source, destination } => {
-            run_encrypt(&key_path, passphrase, source, destination).await
+        Commands::Encrypt { source, destination, extension } => {
+            run_encrypt(&key_path, passphrase, source, destination, &extension).await
         }
-        Commands::Decrypt { source, destination } => {
-            run_decrypt(&key_path, passphrase, source, destination).await
+        Commands::Decrypt { source, destination, extension } => {
+            run_decrypt(&key_path, passphrase, source, destination, &extension).await
         }
         Commands::Keygen => run_keygen().await,
         Commands::Status => run_status(&key_path, passphrase).await,
+        Commands::List { path, long } => run_list(&key_path, passphrase, path, long).await,
     }
 }

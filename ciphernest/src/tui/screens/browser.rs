@@ -33,7 +33,10 @@ pub struct BrowserScreen {
     current_path: PathBuf,
     entries: Vec<FileEntry>,
     list_state: ListState,
+    /// hashed basename -> original basename (for files)
     rename_map: HashMap<String, String>,
+    /// hashed path component (dir name) -> original component
+    dir_name_map: HashMap<String, String>,
     error_msg: Option<String>,
     status_msg: Option<String>,
 }
@@ -48,6 +51,7 @@ impl BrowserScreen {
             entries: Vec::new(),
             list_state: ListState::default(),
             rename_map: HashMap::new(),
+            dir_name_map: HashMap::new(),
             error_msg: None,
             status_msg: None,
         };
@@ -205,7 +209,7 @@ impl BrowserScreen {
     }
 
     fn refresh_sync(&mut self) {
-        self.load_rename_map();
+        self.load_name_maps();
         self.load_entries();
     }
 
@@ -214,15 +218,48 @@ impl BrowserScreen {
         self.status_msg = Some("Refreshed".to_string());
     }
 
-    fn load_rename_map(&mut self) {
+    /// Load stored-name -> original-name mappings from the SQLCipher DB.
+    /// Legacy plaintext map files are only read as a fallback (never written).
+    fn load_name_maps(&mut self) {
         self.rename_map.clear();
-        // Check both .ciphernest_map (new) and .xyris_map (legacy)
-        for map_name in [".ciphernest_map", ".xyris_map"] {
-            let map_path = self.current_path.join(map_name);
-            if let Ok(data) = fs::read_to_string(map_path) {
-                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&data) {
-                    self.rename_map = map;
-                    break;
+        self.dir_name_map.clear();
+
+        let db_and_fp = {
+            let session_mgr = self.session_mgr.lock().unwrap();
+            let session_arc = session_mgr.get_session();
+            let session_guard = session_arc.lock().unwrap();
+            session_guard.as_ref().and_then(|s| {
+                match (s.database(), s.key_fingerprint()) {
+                    (Some(db), Some(fp)) => Some((db, fp)),
+                    _ => None,
+                }
+            })
+        };
+
+        if let Some((db, fingerprint)) = db_and_fp {
+            if let Ok(map) = db.get_encrypted_name_map(&fingerprint) {
+                for (stored_rel, original_rel) in &map {
+                    let stored_parts: Vec<&str> = stored_rel.split('/').collect();
+                    let original_parts: Vec<&str> = original_rel.split('/').collect();
+                    for (stored_comp, original_comp) in stored_parts.iter().zip(original_parts.iter()) {
+                        self.dir_name_map.entry(stored_comp.to_string()).or_insert_with(|| original_comp.to_string());
+                    }
+                    if let (Some(stored_base), Some(original_base)) = (stored_parts.last(), original_parts.last()) {
+                        self.rename_map.entry(stored_base.to_string()).or_insert_with(|| original_base.to_string());
+                    }
+                }
+            }
+        }
+
+        // Legacy fallback: plaintext map files written by older versions.
+        if self.rename_map.is_empty() {
+            for map_name in [".ciphernest_map", ".xyris_map"] {
+                let map_path = self.current_path.join(map_name);
+                if let Ok(data) = fs::read_to_string(map_path) {
+                    if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&data) {
+                        self.rename_map = map;
+                        break;
+                    }
                 }
             }
         }
@@ -255,12 +292,13 @@ impl BrowserScreen {
                 let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
                 
                 if is_dir {
+                    let display_name = self.dir_name_map.get(&name).cloned().unwrap_or(name);
                     self.entries.push(FileEntry {
                         path,
                         is_dir: true,
                         is_encrypted: false,
                         is_video: false,
-                        display_name: name,
+                        display_name,
                     });
                 } else {
                     let ext = path.extension()
@@ -330,10 +368,9 @@ impl BrowserScreen {
     async fn decrypt_and_play(&mut self, idx: usize) -> Result<()> {
         let entry = &self.entries[idx];
         
-        // Get original name
-        let filename = entry.path.file_name().unwrap().to_string_lossy().to_string();
-        let original_name = self.rename_map.get(&filename).cloned().unwrap_or_else(|| filename.clone());
-        
+        // display_name already holds the original filename (resolved from DB)
+        let original_name = entry.display_name.clone();
+
         let temp_file = std::env::temp_dir().join(format!("ciphernest_{}", original_name));
         
         // Show decrypting status
@@ -403,34 +440,25 @@ impl BrowserScreen {
         let dst = entry.path.parent().unwrap().join(format!("{}.ciphernest", hash));
         
         self.status_msg = Some(format!("Encrypting: {}...", entry.display_name));
-        
-        // Get public key from session
-        let public_key = {
+
+        // Encrypt via core (records the mapping in the SQLCipher DB)
+        let session_arc = {
             let session_guard = self.session_mgr.lock().unwrap();
-            let session = session_guard.get_session();
-            let session_guard = session.lock().unwrap();
-            if let Some(s) = session_guard.as_ref() {
-                s.public_key()?
-            } else {
-                return Err(anyhow::anyhow!("Session not available"));
-            }
+            session_guard.get_session()
         };
-        
+
         let src = entry.path.clone();
         let dst_path = dst.clone();
-        
-        task::spawn_blocking(move || {
-            let mut progress = |_, _| {};
-            encrypt_file_streaming(&src, &dst_path, &public_key, &mut progress)
+
+        task::spawn_blocking(move || -> anyhow::Result<()> {
+            let session_guard = session_arc.lock().unwrap();
+            let session = session_guard.as_ref().ok_or_else(|| anyhow::anyhow!("Session not available"))?;
+            ciphernest::fs::encrypt_single(session, &src, &dst_path, None, std::ptr::null_mut())?;
+            Ok(())
         }).await??;
 
         // Delete original
         fs::remove_file(&entry.path)?;
-
-        // Update rename map
-        let filename = dst.file_name().unwrap().to_string_lossy().to_string();
-        self.rename_map.insert(filename, entry.display_name.clone());
-        self.save_rename_map()?;
 
         self.status_msg = Some(format!("Encrypted: {}", entry.display_name));
         self.refresh_sync();
@@ -450,50 +478,34 @@ impl BrowserScreen {
             return Ok(());
         }
 
-        // Get original name
-        let filename = entry.path.file_name().unwrap().to_string_lossy().to_string();
-        let original_name = self.rename_map.get(&filename).cloned().unwrap_or_else(|| filename.clone());
+        // display_name holds the original filename (resolved from DB)
+        let original_name = entry.display_name.clone();
         let dst = entry.path.parent().unwrap().join(&original_name);
-        
+
         self.status_msg = Some(format!("Decrypting: {}...", original_name));
-        
-        // Get private key from session
-        let private_key = {
+
+        // Decrypt via core (records state in the SQLCipher DB)
+        let session_arc = {
             let session_guard = self.session_mgr.lock().unwrap();
-            let session = session_guard.get_session();
-            let session_guard = session.lock().unwrap();
-            if let Some(s) = session_guard.as_ref() {
-                s.private_key()?
-            } else {
-                return Err(anyhow::anyhow!("Session not available"));
-            }
+            session_guard.get_session()
         };
-        
+
         let src = entry.path.clone();
         let dst_path = dst.clone();
-        
-        task::spawn_blocking(move || {
-            let mut progress = |_, _| {};
-            decrypt_file_streaming(&src, &dst_path, &private_key, &mut progress)
+
+        task::spawn_blocking(move || -> anyhow::Result<()> {
+            let session_guard = session_arc.lock().unwrap();
+            let session = session_guard.as_ref().ok_or_else(|| anyhow::anyhow!("Session not available"))?;
+            ciphernest::fs::decrypt_single(session, &src, &dst_path, None, std::ptr::null_mut())?;
+            Ok(())
         }).await??;
 
         // Delete encrypted
         fs::remove_file(&entry.path)?;
 
-        // Update rename map
-        self.rename_map.remove(&filename);
-        self.save_rename_map()?;
-
         self.status_msg = Some(format!("Decrypted: {}", original_name));
         self.refresh_sync();
         
-        Ok(())
-    }
-
-    fn save_rename_map(&self) -> Result<()> {
-        let map_path = self.current_path.join(".ciphernest_map");
-        let json = serde_json::to_string_pretty(&self.rename_map)?;
-        fs::write(map_path, json)?;
         Ok(())
     }
 

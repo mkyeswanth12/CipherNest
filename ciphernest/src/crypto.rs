@@ -52,11 +52,11 @@ pub trait SessionExt {
     where
         F: FnMut(u64, u64, &Path) + Send + 'static;
 
-    async fn encrypt_folder<F>(&self, src: &Path, dst: &Path, progress: F) -> Result<()>
+    async fn encrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<()>
     where
         F: FnMut(u64, u64, &Path) + Send + 'static;
     
-    async fn decrypt_folder<F>(&self, src: &Path, dst: &Path, progress: F) -> Result<()>
+    async fn decrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<()>
     where
         F: FnMut(u64, u64, &Path) + Send + 'static;
 }
@@ -82,11 +82,10 @@ impl SessionExt for Session {
         // Get public key from session
         let public_key = self.public_key()?;
         
+        let fingerprint = self.key_fingerprint().context("No key fingerprint")?;
+        let database = self.database().context("Database not available")?;
         task::spawn_blocking(move || {
-            let mut prog = |current: u64, total: u64| {
-                progress(current, total, &src);
-            };
-            encrypt_file_streaming(&src, &dst, &public_key, &mut prog)
+            ciphernest::fs::encrypt_single_rust(&public_key, &fingerprint, &database, &src, &dst, progress)
         }).await??;
         
         Ok(())
@@ -111,18 +110,17 @@ impl SessionExt for Session {
         
         // Get private key from session
         let private_key = self.private_key()?;
-        
+        let fingerprint = self.key_fingerprint().context("No key fingerprint")?;
+        let database = self.database().context("Database not available")?;
+
         task::spawn_blocking(move || {
-            let mut prog = |current: u64, total: u64| {
-                progress(current, total, &src);
-            };
-            decrypt_file_streaming(&src, &dst, &private_key, &mut prog)
+            ciphernest::fs::decrypt_single_rust(&private_key, &fingerprint, &database, &src, &dst, progress)
         }).await??;
         
         Ok(())
     }
 
-    async fn encrypt_folder<F>(&self, src: &Path, dst: &Path, progress: F) -> Result<()>
+    async fn encrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<()>
     where
         F: FnMut(u64, u64, &Path) + Send + 'static,
     {
@@ -130,20 +128,23 @@ impl SessionExt for Session {
         use ciphernest::fs::encrypt_folder_rust;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
-        
+
         let src = src.to_path_buf();
         let dst = dst.to_path_buf();
+        let ext = ext.to_string();
         let public_key = self.public_key()?;
-        
+        let fingerprint = self.key_fingerprint().context("No key fingerprint")?;
+        let database = self.database().context("Database not available")?;
+
         task::spawn_blocking(move || {
             let cancel = Arc::new(AtomicBool::new(false));
-            encrypt_folder_rust(&public_key, &src, &dst, progress, Some(cancel))
+            encrypt_folder_rust(&public_key, &fingerprint, &database, &src, &dst, &ext, progress, Some(cancel))
         }).await??;
         
         Ok(())
     }
 
-    async fn decrypt_folder<F>(&self, src: &Path, dst: &Path, progress: F) -> Result<()>
+    async fn decrypt_folder<F>(&self, src: &Path, dst: &Path, ext: &str, progress: F) -> Result<()>
     where
         F: FnMut(u64, u64, &Path) + Send + 'static,
     {
@@ -151,14 +152,17 @@ impl SessionExt for Session {
         use ciphernest::fs::decrypt_folder_rust;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
-        
+
         let src = src.to_path_buf();
         let dst = dst.to_path_buf();
+        let ext = ext.to_string();
         let private_key = self.private_key()?;
-        
+        let fingerprint = self.key_fingerprint().context("No key fingerprint")?;
+        let database = self.database().context("Database not available")?;
+
         task::spawn_blocking(move || {
             let cancel = Arc::new(AtomicBool::new(false));
-            decrypt_folder_rust(&private_key, &src, &dst, progress, Some(cancel))
+            decrypt_folder_rust(&private_key, &fingerprint, &database, &src, &dst, &ext, progress, Some(cancel))
         }).await??;
         
         Ok(())
