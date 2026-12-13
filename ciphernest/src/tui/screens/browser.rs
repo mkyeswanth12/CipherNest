@@ -1,0 +1,507 @@
+use crate::crypto::SessionManager;
+use crate::tui::screens::{Screen, ScreenImpl};
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::terminal;
+use ciphernest::session::Session;
+use ciphernest::crypto::{encrypt_file_streaming, decrypt_file_streaming, PublicKey, PrivateKey};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    Frame,
+};
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::task;
+
+#[derive(Debug, Clone)]
+struct FileEntry {
+    path: PathBuf,
+    is_dir: bool,
+    is_encrypted: bool,
+    is_video: bool,
+    display_name: String,
+}
+
+pub struct BrowserScreen {
+    session_mgr: Arc<Mutex<SessionManager>>,
+    current_path: PathBuf,
+    entries: Vec<FileEntry>,
+    list_state: ListState,
+    rename_map: HashMap<String, String>,
+    error_msg: Option<String>,
+    status_msg: Option<String>,
+}
+
+impl BrowserScreen {
+    pub fn new(session_mgr: Arc<Mutex<SessionManager>>, start_path: Option<PathBuf>) -> Self {
+        let start_path = start_path.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        
+        let mut browser = Self {
+            session_mgr,
+            current_path: start_path,
+            entries: Vec::new(),
+            list_state: ListState::default(),
+            rename_map: HashMap::new(),
+            error_msg: None,
+            status_msg: None,
+        };
+        // Load entries immediately
+        browser.refresh_sync();
+        browser
+    }
+
+    pub fn render(&mut self, f: &mut Frame, area: Rect) {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),  // Path bar
+                Constraint::Min(0),     // File list
+                Constraint::Length(2),  // Status/Help
+            ])
+            .split(area);
+
+        // Current path
+        let path_text = format!(" 📁 {}", self.current_path.display());
+        let path_bar = Paragraph::new(path_text)
+            .style(Style::default().fg(Color::Cyan))
+            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Cyan)));
+        f.render_widget(path_bar, chunks[0]);
+
+        // File list
+        let items: Vec<ListItem> = self.entries.iter().map(|e| {
+            let icon = if e.is_dir {
+                "📁 "
+            } else if e.is_video {
+                "🎬 "
+            } else if e.is_encrypted {
+                "🔒 "
+            } else {
+                "📄 "
+            };
+            
+            let style = if e.is_encrypted {
+                Style::default().fg(Color::Yellow)
+            } else if e.is_video {
+                Style::default().fg(Color::Green)
+            } else if e.is_dir {
+                Style::default().fg(Color::Blue)
+            } else {
+                Style::default()
+            };
+            
+            ListItem::new(Line::from(vec![
+                Span::styled(icon, style),
+                Span::styled(&e.display_name, style),
+            ]))
+        }).collect();
+
+        let list = List::new(items)
+            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::Magenta)))
+            .highlight_style(Style::default().bg(Color::Blue).fg(Color::Black).add_modifier(Modifier::BOLD))
+            .highlight_symbol("▶ ");
+
+        f.render_stateful_widget(list, chunks[1], &mut self.list_state);
+
+        // Status/Help bar
+        let help = if let Some(err) = &self.error_msg {
+            Line::from(vec![Span::styled(format!("Error: {}", err), Style::default().fg(Color::Red))])
+        } else if let Some(status) = &self.status_msg {
+            Line::from(vec![Span::styled(status, Style::default().fg(Color::Green))])
+        } else {
+            Line::from(vec![
+                Span::styled("↑↓/jk: navigate  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("Enter: open/play  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("e: encrypt  ", Style::default().fg(Color::Yellow)),
+                Span::styled("d: decrypt  ", Style::default().fg(Color::Green)),
+                Span::styled("r: refresh  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("b: back  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("k: key mgr  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("s: settings  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("l: lock  ", Style::default().fg(Color::Red)),
+                Span::styled("q: quit", Style::default().fg(Color::DarkGray)),
+            ])
+        };
+        
+        let help_widget = Paragraph::new(help)
+            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(Color::DarkGray)));
+        f.render_widget(help_widget, chunks[2]);
+    }
+
+    pub async fn handle_key(&mut self, key: KeyEvent) -> Result<Option<Screen>> {
+        // Clear error/status on new input
+        self.error_msg = None;
+        self.status_msg = None;
+
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.select_previous();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.select_next();
+            }
+            KeyCode::Enter => {
+                self.open_selected().await?;
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                self.encrypt_selected().await?;
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                self.decrypt_selected().await?;
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.refresh().await;
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Backspace => {
+                self.go_up();
+            }
+            KeyCode::Char('K') => {
+                return Ok(Some(Screen::KeyManager));
+            }
+            KeyCode::Char('s') | KeyCode::Char('S') => {
+                return Ok(Some(Screen::Settings));
+            }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                return Ok(Some(Screen::Login)); // Lock
+            }
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
+                return Ok(None); // Quit from main
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn select_next(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let i = self.list_state.selected().unwrap_or(0);
+        if i + 1 < self.entries.len() {
+            self.list_state.select(Some(i + 1));
+        }
+    }
+
+    fn select_previous(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let i = self.list_state.selected().unwrap_or(0);
+        if i > 0 {
+            self.list_state.select(Some(i - 1));
+        }
+    }
+
+    fn go_up(&mut self) {
+        if self.current_path != Path::new("/") {
+            self.current_path = self.current_path.parent().unwrap().to_path_buf();
+            self.refresh_sync();
+        }
+    }
+
+    fn refresh_sync(&mut self) {
+        self.load_rename_map();
+        self.load_entries();
+    }
+
+    async fn refresh(&mut self) {
+        self.refresh_sync();
+        self.status_msg = Some("Refreshed".to_string());
+    }
+
+    fn load_rename_map(&mut self) {
+        self.rename_map.clear();
+        // Check both .ciphernest_map (new) and .xyris_map (legacy)
+        for map_name in [".ciphernest_map", ".xyris_map"] {
+            let map_path = self.current_path.join(map_name);
+            if let Ok(data) = fs::read_to_string(map_path) {
+                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&data) {
+                    self.rename_map = map;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn load_entries(&mut self) {
+        self.entries.clear();
+        
+        // Add parent entry
+        if self.current_path != Path::new("/") {
+            self.entries.push(FileEntry {
+                path: self.current_path.parent().unwrap().to_path_buf(),
+                is_dir: true,
+                is_encrypted: false,
+                is_video: false,
+                display_name: "..".to_string(),
+            });
+        }
+
+        if let Ok(entries) = fs::read_dir(&self.current_path) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                
+                // Skip hidden
+                if name.starts_with('.') {
+                    continue;
+                }
+
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                
+                if is_dir {
+                    self.entries.push(FileEntry {
+                        path,
+                        is_dir: true,
+                        is_encrypted: false,
+                        is_video: false,
+                        display_name: name,
+                    });
+                } else {
+                    let ext = path.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_lowercase())
+                        .unwrap_or_default();
+                    
+                    let is_video = matches!(ext.as_str(), "mp4" | "mkv" | "avi" | "mov" | "webm" | "m4v");
+                    let is_encrypted = name.ends_with(".ciphernest") || name.ends_with(".xyris");
+                    
+                    let display_name = if is_encrypted {
+                        self.rename_map.get(&name).cloned().unwrap_or(name)
+                    } else {
+                        name
+                    };
+
+                    self.entries.push(FileEntry {
+                        path,
+                        is_dir: false,
+                        is_encrypted,
+                        is_video,
+                        display_name,
+                    });
+                }
+            }
+        }
+
+        // Sort: dirs first, then by name
+        self.entries.sort_by(|a, b| {
+            match (a.is_dir, b.is_dir) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.display_name.cmp(&b.display_name),
+            }
+        });
+
+        // Reset selection
+        if !self.entries.is_empty() {
+            self.list_state.select(Some(0));
+        }
+    }
+
+    async fn open_selected(&mut self) -> Result<()> {
+        let idx = self.list_state.selected().unwrap_or(0);
+        if idx >= self.entries.len() {
+            return Ok(());
+        }
+
+        let entry = &self.entries[idx];
+        
+        if entry.is_dir {
+            self.current_path = entry.path.clone();
+            self.refresh_sync();
+            return Ok(());
+        }
+
+        // Play video or decrypt & play
+        if entry.is_encrypted {
+            self.decrypt_and_play(idx).await?;
+        } else if entry.is_video {
+            self.play_video(&entry.path).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn decrypt_and_play(&mut self, idx: usize) -> Result<()> {
+        let entry = &self.entries[idx];
+        
+        // Get original name
+        let filename = entry.path.file_name().unwrap().to_string_lossy().to_string();
+        let original_name = self.rename_map.get(&filename).cloned().unwrap_or_else(|| filename.clone());
+        
+        let temp_file = std::env::temp_dir().join(format!("ciphernest_{}", original_name));
+        
+        // Show decrypting status
+        self.status_msg = Some(format!("Decrypting: {}...", original_name));
+        
+        // Get private key from session
+        let private_key = {
+            let session_guard = self.session_mgr.lock().unwrap();
+            let session = session_guard.get_session();
+            let session_guard = session.lock().unwrap();
+            if let Some(s) = session_guard.as_ref() {
+                s.private_key()?
+            } else {
+                return Err(anyhow::anyhow!("Session not available"));
+            }
+        };
+        
+        let src = entry.path.clone();
+        let dst = temp_file.clone();
+        
+        task::spawn_blocking(move || {
+            let mut progress = |_, _| {};
+            decrypt_file_streaming(&src, Path::new(&dst), &private_key, &mut progress)
+        }).await??;
+        
+        // Play with mpv (suspend TUI)
+        self.play_video(Path::new(&temp_file)).await?;
+        
+        // Cleanup temp file after playback
+        let _ = fs::remove_file(&temp_file);
+
+        Ok(())
+    }
+
+    async fn play_video(&self, path: &Path) -> Result<()> {
+        // Suspend TUI: leave alternate screen, disable raw mode
+        crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
+        crossterm::terminal::disable_raw_mode()?;
+        
+        // Run mpv
+        let status = std::process::Command::new("mpv")
+            .arg(path)
+            .status();
+        
+        // Resume TUI: enable raw mode, enter alternate screen
+        crossterm::terminal::enable_raw_mode()?;
+        crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
+        
+        status?;
+        Ok(())
+    }
+
+    async fn encrypt_selected(&mut self) -> Result<()> {
+        let idx = self.list_state.selected().unwrap_or(0);
+        if idx >= self.entries.len() {
+            return Ok(());
+        }
+
+        let entry = &self.entries[idx];
+        
+        if entry.is_dir || entry.is_encrypted {
+            return Ok(());
+        }
+
+        // Generate hash name
+        let hash = self.hash_path(&entry.path);
+        let dst = entry.path.parent().unwrap().join(format!("{}.ciphernest", hash));
+        
+        self.status_msg = Some(format!("Encrypting: {}...", entry.display_name));
+        
+        // Get public key from session
+        let public_key = {
+            let session_guard = self.session_mgr.lock().unwrap();
+            let session = session_guard.get_session();
+            let session_guard = session.lock().unwrap();
+            if let Some(s) = session_guard.as_ref() {
+                s.public_key()?
+            } else {
+                return Err(anyhow::anyhow!("Session not available"));
+            }
+        };
+        
+        let src = entry.path.clone();
+        let dst_path = dst.clone();
+        
+        task::spawn_blocking(move || {
+            let mut progress = |_, _| {};
+            encrypt_file_streaming(&src, &dst_path, &public_key, &mut progress)
+        }).await??;
+
+        // Delete original
+        fs::remove_file(&entry.path)?;
+
+        // Update rename map
+        let filename = dst.file_name().unwrap().to_string_lossy().to_string();
+        self.rename_map.insert(filename, entry.display_name.clone());
+        self.save_rename_map()?;
+
+        self.status_msg = Some(format!("Encrypted: {}", entry.display_name));
+        self.refresh_sync();
+        
+        Ok(())
+    }
+
+    async fn decrypt_selected(&mut self) -> Result<()> {
+        let idx = self.list_state.selected().unwrap_or(0);
+        if idx >= self.entries.len() {
+            return Ok(());
+        }
+
+        let entry = &self.entries[idx];
+        
+        if !entry.is_encrypted {
+            return Ok(());
+        }
+
+        // Get original name
+        let filename = entry.path.file_name().unwrap().to_string_lossy().to_string();
+        let original_name = self.rename_map.get(&filename).cloned().unwrap_or_else(|| filename.clone());
+        let dst = entry.path.parent().unwrap().join(&original_name);
+        
+        self.status_msg = Some(format!("Decrypting: {}...", original_name));
+        
+        // Get private key from session
+        let private_key = {
+            let session_guard = self.session_mgr.lock().unwrap();
+            let session = session_guard.get_session();
+            let session_guard = session.lock().unwrap();
+            if let Some(s) = session_guard.as_ref() {
+                s.private_key()?
+            } else {
+                return Err(anyhow::anyhow!("Session not available"));
+            }
+        };
+        
+        let src = entry.path.clone();
+        let dst_path = dst.clone();
+        
+        task::spawn_blocking(move || {
+            let mut progress = |_, _| {};
+            decrypt_file_streaming(&src, &dst_path, &private_key, &mut progress)
+        }).await??;
+
+        // Delete encrypted
+        fs::remove_file(&entry.path)?;
+
+        // Update rename map
+        self.rename_map.remove(&filename);
+        self.save_rename_map()?;
+
+        self.status_msg = Some(format!("Decrypted: {}", original_name));
+        self.refresh_sync();
+        
+        Ok(())
+    }
+
+    fn save_rename_map(&self) -> Result<()> {
+        let map_path = self.current_path.join(".ciphernest_map");
+        let json = serde_json::to_string_pretty(&self.rename_map)?;
+        fs::write(map_path, json)?;
+        Ok(())
+    }
+
+    fn hash_path(&self, path: &Path) -> String {
+        use sha2::{Sha256, Digest};
+        let mut hasher = Sha256::new();
+        hasher.update(path.to_string_lossy().as_bytes());
+        let result = hasher.finalize();
+        hex::encode(result)[..16].to_string()
+    }
+}

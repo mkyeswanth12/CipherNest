@@ -1,0 +1,147 @@
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+mod cli;
+mod crypto;
+mod tui;
+
+use cli::{run_encrypt, run_decrypt, run_keygen, run_status};
+use tui::run_tui;
+
+#[derive(Parser)]
+#[command(name = "ciphernest")]
+#[command(about = "CipherNest - Hybrid Encryption CLI/TUI", long_about = None)]
+#[command(version = "0.1.0")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    /// Path to RSA private key (PKCS#8 PEM format)
+    #[arg(short = 'k', long, global = true, default_value_t = default_key_path())]
+    key: String,
+
+    /// Passphrase from stdin (use "-" to read from stdin)
+    #[arg(long, global = true)]
+    passphrase_stdin: bool,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Encrypt a file or folder
+    Encrypt {
+        /// Source file or directory
+        source: PathBuf,
+        /// Destination (optional, defaults to source.ciphernest for files, source for folders)
+        destination: Option<PathBuf>,
+    },
+    /// Decrypt a file or folder
+    Decrypt {
+        /// Source encrypted file or directory
+        source: PathBuf,
+        /// Destination (optional, defaults to original name for files, source for folders)
+        destination: Option<PathBuf>,
+    },
+    /// Generate/reset RSA key pair at default location
+    Keygen,
+    /// Show session status
+    Status,
+}
+
+fn default_key_path() -> String {
+    PathBuf::from("keys").join("ciphernest_rsa_key")
+        .to_string_lossy()
+        .to_string()
+}
+
+fn print_help() {
+    println!("CipherNest - Hybrid Encryption CLI/TUI");
+    println!();
+    println!("USAGE:");
+    println!("    ciphernest                    Launch TUI (default)");
+    println!("    ciphernest --help             Show this help");
+    println!("    ciphernest --version          Show version");
+    println!("    ciphernest <COMMAND> [ARGS]   Run CLI command");
+    println!();
+    println!("COMMANDS:");
+    println!("    encrypt <SRC> [DST]    Encrypt file or folder");
+    println!("    decrypt <SRC> [DST]    Decrypt file or folder");
+    println!("    keygen               Generate/reset RSA key pair at default location");
+    println!("    status               Show session status");
+    println!();
+    println!("GLOBAL OPTIONS:");
+    println!("    -k, --key <PATH>          Path to RSA private key [default: ~/.ciphernest/keys/ciphernest_rsa_key]");
+    println!("    --passphrase-stdin        Read passphrase from stdin");
+    println!("    -h, --help                Print help");
+    println!("    -V, --version             Print version");
+    println!();
+    println!("PASSPHRASE:");
+    println!("    Not accepted as CLI argument (security).");
+    println!("    Use --passphrase-stdin or interactive prompt (default).");
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    
+    // Check for --help or --version first (before any parsing)
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ciphernest {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    
+    // Check if no command given (only global flags or no args) -> launch TUI
+    // A command is a subcommand like encrypt, decrypt, keygen, status
+    let has_command = args.iter().skip(1).any(|a| {
+        !a.starts_with('-') && matches!(a.as_str(), "encrypt" | "decrypt" | "keygen" | "status")
+    });
+    
+    if !has_command {
+        // Launch TUI
+        let passphrase = if args.iter().any(|a| a == "--passphrase-stdin") {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            Some(buf.trim().to_string())
+        } else {
+            None
+        };
+        
+        let key_arg = args.iter().find(|a| *a == "-k" || *a == "--key")
+            .and_then(|_| args.iter().skip_while(|a| *a != "-k" && *a != "--key").nth(1))
+            .map(|s| s.to_string())
+            .unwrap_or_else(default_key_path);
+        
+        let key_path = PathBuf::from(key_arg);
+        return run_tui(&key_path, passphrase).await;
+    }
+    
+    // Parse CLI commands
+    let cli = Cli::parse();
+    
+    // Determine passphrase
+    let passphrase = if cli.passphrase_stdin {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        Some(buf.trim().to_string())
+    } else {
+        None
+    };
+    
+    let key_path = PathBuf::from(cli.key);
+    
+    match cli.command.unwrap() {
+        Commands::Encrypt { source, destination } => {
+            run_encrypt(&key_path, passphrase, source, destination).await
+        }
+        Commands::Decrypt { source, destination } => {
+            run_decrypt(&key_path, passphrase, source, destination).await
+        }
+        Commands::Keygen => run_keygen().await,
+        Commands::Status => run_status(&key_path, passphrase).await,
+    }
+}
