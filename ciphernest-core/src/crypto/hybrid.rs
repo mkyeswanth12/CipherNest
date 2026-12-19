@@ -1,4 +1,7 @@
-use crate::crypto::formats::{decrypt_file_content, encrypt_file_content, generate_aes_key, generate_nonce, EncryptedFile, FileHeader, HEADER_SIZE, KEY_LENGTH_SIZE, MAGIC, NONCE_SIZE, VERSION};
+use crate::crypto::formats::{
+    decrypt_file_content, encrypt_file_content, generate_aes_key, generate_nonce, EncryptedFile,
+    FileHeader, HEADER_SIZE, KEY_LENGTH_SIZE, MAGIC, NONCE_SIZE, VERSION,
+};
 use crate::crypto::keys::{PrivateKey, PublicKey};
 use crate::error::{Result, XyrisError};
 use aes_gcm::aead::Aead;
@@ -7,11 +10,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-pub fn encrypt_file(
-    src: &Path,
-    dst: &Path,
-    public_key: &PublicKey,
-) -> Result<()> {
+pub fn encrypt_file(src: &Path, dst: &Path, public_key: &PublicKey) -> Result<()> {
     let plaintext = std::fs::read(src)?;
 
     let aes_key = generate_aes_key();
@@ -31,24 +30,89 @@ pub fn encrypt_file(
     file.write_all(&nonce)?;
     file.write_all(&ciphertext)?;
     file.flush()?;
+    file.get_ref().sync_all()?;
 
     Ok(())
 }
 
-pub fn decrypt_file(
-    src: &Path,
-    dst: &Path,
-    private_key: &PrivateKey,
-) -> Result<()> {
+pub fn decrypt_file(src: &Path, dst: &Path, private_key: &PrivateKey) -> Result<()> {
     let mut file = BufReader::new(File::open(src)?);
     let encrypted = EncryptedFile::read(&mut file)?;
 
     let aes_key = private_key.decrypt_oaep(&encrypted.wrapped_key)?;
     let plaintext = decrypt_file_content(&encrypted.ciphertext, &aes_key, &encrypted.nonce)?;
 
-    std::fs::write(dst, plaintext)?;
+    {
+        use std::io::Write as _;
+        let mut out = File::create(dst)?;
+        out.write_all(&plaintext)?;
+        out.sync_all()?;
+    }
 
     Ok(())
+}
+
+fn create_temp_sibling(dst: &Path) -> Result<(std::path::PathBuf, File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "ciphernest-out".to_string());
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(".{}.tmp{}.{}.{}", file_name, std::process::id(), nanos, n);
+        let candidate = match dst.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => std::path::PathBuf::from(tmp_name),
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(XyrisError::Crypto("could not create temp file".into()))
+}
+
+fn fsync_parent_of(path: &Path) -> Result<()> {
+    let parent: &Path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = File::open(parent)?;
+    dir.sync_all()?;
+    Ok(())
+}
+
+/// Flush + sync a finished temp writer, close it, rename over `dst`, and
+/// fsync the parent directory. On error the temp file is removed and any
+/// pre-existing `dst` is left untouched.
+fn finish_temp_writer(writer: BufWriter<File>, tmp_path: &Path, dst: &Path) -> Result<()> {
+    let mut writer = writer;
+    let outcome = (|| -> Result<()> {
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        std::fs::rename(tmp_path, dst)?;
+        fsync_parent_of(dst)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        std::fs::remove_file(tmp_path).ok();
+    }
+    outcome
 }
 
 pub fn encrypt_file_streaming<F>(
@@ -62,52 +126,52 @@ where
 {
     let file_size = std::fs::metadata(src)?.len();
     let mut src_file = BufReader::new(File::open(src)?);
-    let mut dst_file = BufWriter::new(File::create(dst)?);
-    let mut dst_file = BufWriter::new(File::create(dst)?);
+    let (tmp_path, tmp_file) = create_temp_sibling(dst)?;
+    let mut dst_file = BufWriter::new(tmp_file);
+    let result = (|| -> Result<()> {
+        let aes_key = generate_aes_key();
+        let base_nonce = generate_nonce();
+        let wrapped_key = public_key.encrypt_oaep(&aes_key)?;
 
-    let aes_key = generate_aes_key();
-    let base_nonce = generate_nonce();
-    let wrapped_key = public_key.encrypt_oaep(&aes_key)?;
+        let header = FileHeader {
+            version: VERSION,
+            wrapped_key_len: wrapped_key.len() as u16,
+        };
+        header.write(&mut dst_file)?;
+        dst_file.write_all(&wrapped_key)?;
+        dst_file.write_all(&base_nonce)?;
 
-    let header = FileHeader {
-        version: VERSION,
-        wrapped_key_len: wrapped_key.len() as u16,
-    };
+        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&aes_key)
+            .map_err(|_| XyrisError::Crypto("Invalid key size".into()))?;
 
-    header.write(&mut dst_file)?;
-    dst_file.write_all(&wrapped_key)?;
-    dst_file.write_all(&base_nonce)?;
-
-    let cipher = aes_gcm::Aes256Gcm::new_from_slice(&aes_key)
-        .map_err(|_| XyrisError::Crypto("Invalid key size".into()))?;
-
-    let mut buffer = [0u8; 64 * 1024];
-    let mut total_read = 0u64;
-    let mut chunk_index = 0u32;
-
-    loop {
-        let n = src_file.read(&mut buffer)?;
-        if n == 0 {
-            break;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut total_read = 0u64;
+        let mut chunk_index = 0u32;
+        loop {
+            let n = src_file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            let mut chunk_nonce = base_nonce;
+            chunk_nonce[8..12].copy_from_slice(&chunk_index.to_le_bytes());
+            let nonce_ref = aes_gcm::Nonce::from_slice(&chunk_nonce);
+            let ciphertext = cipher
+                .encrypt(nonce_ref, &buffer[..n])
+                .map_err(|_| XyrisError::Crypto("Encryption failed".into()))?;
+            dst_file.write_all(&ciphertext)?;
+            total_read += n as u64;
+            progress(total_read, file_size);
+            chunk_index = chunk_index
+                .checked_add(1)
+                .ok_or_else(|| XyrisError::Crypto("file too large".into()))?;
         }
-
-        // Create unique nonce for each chunk: base_nonce + chunk_index
-        let mut chunk_nonce = base_nonce;
-        chunk_nonce[8..12].copy_from_slice(&chunk_index.to_le_bytes());
-        let nonce_ref = aes_gcm::Nonce::from_slice(&chunk_nonce);
-
-        let ciphertext = cipher
-            .encrypt(nonce_ref, &buffer[..n])
-            .map_err(|_| XyrisError::Crypto("Encryption failed".into()))?;
-
-        dst_file.write_all(&ciphertext)?;
-        total_read += n as u64;
-        progress(total_read, file_size);
-        chunk_index += 1;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        std::fs::remove_file(&tmp_path).ok();
+        return Err(e);
     }
-
-    dst_file.flush()?;
-    Ok(())
+    finish_temp_writer(dst_file, &tmp_path, dst)
 }
 
 pub fn decrypt_file_streaming<F>(
@@ -136,50 +200,45 @@ where
     let cipher = aes_gcm::Aes256Gcm::new_from_slice(&aes_key)
         .map_err(|_| XyrisError::Crypto("Invalid key size".into()))?;
 
-    let mut dst_file = BufWriter::new(File::create(dst)?);
-    let mut total_read = HEADER_SIZE as u64 + header.wrapped_key_len as u64 + NONCE_SIZE as u64;
-    let mut chunk_index = 0u32;
-    const CHUNK_CIPHERTEXT_SIZE: usize = 64 * 1024 + 16; // 64KB plaintext + 16 byte GCM tag
-
-    loop {
-        // Read exactly one chunk of ciphertext (64KB + 16 bytes for GCM tag)
-        let mut chunk_buffer = [0u8; CHUNK_CIPHERTEXT_SIZE];
-        let mut bytes_read = 0;
-        while bytes_read < CHUNK_CIPHERTEXT_SIZE {
-            let n = src_file.read(&mut chunk_buffer[bytes_read..])?;
-            if n == 0 {
-                if bytes_read == 0 {
-                    break; // EOF
-                } else {
+    let (tmp_path, tmp_file) = create_temp_sibling(dst)?;
+    let mut dst_file = BufWriter::new(tmp_file);
+    let result = (|| -> Result<()> {
+        let mut total_read = HEADER_SIZE as u64 + header.wrapped_key_len as u64 + NONCE_SIZE as u64;
+        let mut chunk_index = 0u32;
+        const CHUNK_CIPHERTEXT_SIZE: usize = 64 * 1024 + 16;
+        loop {
+            let mut chunk_buffer = [0u8; CHUNK_CIPHERTEXT_SIZE];
+            let mut bytes_read = 0;
+            while bytes_read < CHUNK_CIPHERTEXT_SIZE {
+                let n = src_file.read(&mut chunk_buffer[bytes_read..])?;
+                if n == 0 {
                     break;
                 }
+                bytes_read += n;
             }
-            bytes_read += n;
+            if bytes_read == 0 {
+                break;
+            }
+            total_read += bytes_read as u64;
+            let mut chunk_nonce = base_nonce;
+            chunk_nonce[8..12].copy_from_slice(&chunk_index.to_le_bytes());
+            let nonce_ref = aes_gcm::Nonce::from_slice(&chunk_nonce);
+            let plaintext = cipher
+                .decrypt(nonce_ref, &chunk_buffer[..bytes_read])
+                .map_err(|_| XyrisError::Crypto("Decryption failed (auth tag mismatch)".into()))?;
+            dst_file.write_all(&plaintext)?;
+            progress(total_read, file_size);
+            chunk_index = chunk_index
+                .checked_add(1)
+                .ok_or_else(|| XyrisError::Crypto("file too large".into()))?;
         }
-        
-        if bytes_read == 0 {
-            break; // EOF
-        }
-        
-        total_read += bytes_read as u64;
-
-        // Create unique nonce for each chunk: base_nonce + chunk_index (create fresh copy)
-        let mut chunk_nonce = base_nonce;
-        chunk_nonce[8..12].copy_from_slice(&chunk_index.to_le_bytes());
-        let nonce_ref = aes_gcm::Nonce::from_slice(&chunk_nonce);
-
-        let plaintext = cipher
-            .decrypt(nonce_ref, &chunk_buffer[..bytes_read])
-            .map_err(|_| XyrisError::Crypto("Decryption failed (auth tag mismatch)".into()))?;
-
-        dst_file.write_all(&plaintext)?;
-        total_read += bytes_read as u64;
-        progress(total_read, file_size);
-        chunk_index += 1;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        std::fs::remove_file(&tmp_path).ok();
+        return Err(e);
     }
-
-    dst_file.flush()?;
-    Ok(())
+    finish_temp_writer(dst_file, &tmp_path, dst)
 }
 
 pub fn is_xyris_file(path: &Path) -> bool {

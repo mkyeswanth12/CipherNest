@@ -18,12 +18,8 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
-type CProgressCallback = extern "C" fn(
-    ctx: *mut c_void,
-    current: u64,
-    total: u64,
-    path: *const c_char,
-);
+type CProgressCallback =
+    extern "C" fn(ctx: *mut c_void, current: u64, total: u64, path: *const c_char);
 
 pub struct OperationResult {
     pub total_files: usize,
@@ -93,8 +89,7 @@ fn hash_rel_path(rel_path: &Path, ext: &str) -> PathBuf {
 /// the DB/legacy maps must never escape the destination directory.
 fn is_safe_rel_path(path: &Path) -> bool {
     use std::path::Component;
-    !path.as_os_str().is_empty()
-        && path.components().all(|c| matches!(c, Component::Normal(_)))
+    !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// Strip the encrypted extension from every component of a hashed relative path.
@@ -191,7 +186,12 @@ fn encrypt_folder_impl(
     let vault_id = database.create_vault(fingerprint, &dst.to_string_lossy(), "encrypting")?;
 
     // Create root node for the vault
-    let root_node_id = database.create_node(vault_id, None, "dir", &dst.file_name().unwrap().to_string_lossy())?;
+    let root_node_id = database.create_node(
+        vault_id,
+        None,
+        "dir",
+        &dst.file_name().unwrap().to_string_lossy(),
+    )?;
 
     // Mirror every directory (including empty ones) as a hashed directory,
     // so empty folders survive encryption instead of being dropped.
@@ -246,7 +246,10 @@ fn encrypt_folder_impl(
                 match record_result {
                     Ok(()) => {
                         if let Err(e) = std::fs::remove_file(src_path) {
-                            eprintln!("WARNING: Failed to delete original file {:?}: {}", src_path, e);
+                            eprintln!(
+                                "WARNING: Failed to delete original file {:?}: {}",
+                                src_path, e
+                            );
                         }
                         result.processed_files += 1;
                         result.bytes_processed += entry.size;
@@ -254,13 +257,18 @@ fn encrypt_folder_impl(
                     Err(e) => {
                         std::fs::remove_file(&dst_path).ok();
                         eprintln!("ERROR recording {:?} in DB: {}", src_path, e);
-                        result.failed_files.push((src_path.to_path_buf(), format!("database record failed: {}", e)));
+                        result.failed_files.push((
+                            src_path.to_path_buf(),
+                            format!("database record failed: {}", e),
+                        ));
                     }
                 }
             }
             Err(e) => {
                 eprintln!("ERROR encrypting {:?}: {}", src_path, e);
-                result.failed_files.push((src_path.to_path_buf(), e.to_string()));
+                result
+                    .failed_files
+                    .push((src_path.to_path_buf(), e.to_string()));
             }
         }
     }
@@ -289,9 +297,23 @@ pub fn encrypt_folder(
     cancel: Arc<AtomicBool>,
 ) -> Result<OperationResult> {
     let public_key = session.public_key()?;
-    let fingerprint = session.key_fingerprint().ok_or(crate::error::XyrisError::NotInitialized)?;
-    let database = session.database().ok_or(crate::error::XyrisError::NotInitialized)?;
-    encrypt_folder_impl(&public_key, &fingerprint, &database, src, dst, NEW_EXT, cb, cb_ctx, cancel)
+    let fingerprint = session
+        .key_fingerprint()
+        .ok_or(crate::error::XyrisError::NotInitialized)?;
+    let database = session
+        .database()
+        .ok_or(crate::error::XyrisError::NotInitialized)?;
+    encrypt_folder_impl(
+        &public_key,
+        &fingerprint,
+        &database,
+        src,
+        dst,
+        NEW_EXT,
+        cb,
+        cb_ctx,
+        cancel,
+    )
 }
 
 fn decrypt_folder_impl(
@@ -323,7 +345,12 @@ fn decrypt_folder_impl(
     // NOTE: vaults.status CHECK only allows ('encrypting','complete','failed','decrypted'),
     // so start as "encrypting" and update to "decrypted" on completion below.
     let vault_id = database.create_vault(fingerprint, &src.to_string_lossy(), "encrypting")?;
-    let root_node_id = database.create_node(vault_id, None, "dir", &dst.file_name().unwrap().to_string_lossy())?;
+    let root_node_id = database.create_node(
+        vault_id,
+        None,
+        "dir",
+        &dst.file_name().unwrap().to_string_lossy(),
+    )?;
 
     // Restore every directory (including empty ones) under its original
     // name. Resolution is extension-agnostic: components are mapped from
@@ -334,14 +361,23 @@ fn decrypt_folder_impl(
     let mut dir_stem_map: HashMap<String, String> = HashMap::new();
     for (stored_rel, original_rel) in database.get_encrypted_name_map(fingerprint)? {
         for (stored_comp, original_comp) in stored_rel.split('/').zip(original_rel.split('/')) {
-            dir_name_map.entry(stored_comp.to_string()).or_insert_with(|| original_comp.to_string());
-            let stem = stored_comp.rsplit_once('.').map(|(s, _)| s).unwrap_or(stored_comp);
-            dir_stem_map.entry(stem.to_string()).or_insert_with(|| original_comp.to_string());
+            dir_name_map
+                .entry(stored_comp.to_string())
+                .or_insert_with(|| original_comp.to_string());
+            let stem = stored_comp
+                .rsplit_once('.')
+                .map(|(s, _)| s)
+                .unwrap_or(stored_comp);
+            dir_stem_map
+                .entry(stem.to_string())
+                .or_insert_with(|| original_comp.to_string());
         }
     }
     for name in database.get_all_dir_names(fingerprint)? {
         for cand_ext in [&ext, NEW_EXT, OLD_EXT] {
-            dir_name_map.entry(hash_filename(&name, cand_ext)).or_insert_with(|| name.clone());
+            dir_name_map
+                .entry(hash_filename(&name, cand_ext))
+                .or_insert_with(|| name.clone());
         }
         dir_stem_map.entry(hash_filename(&name, "")).or_insert(name);
     }
@@ -353,7 +389,9 @@ fn decrypt_folder_impl(
         if let Some(orig) = dir_stem_map.get(stem) {
             return orig.clone();
         }
-        unhash_rel_path(Path::new(comp), &ext).to_string_lossy().to_string()
+        unhash_rel_path(Path::new(comp), &ext)
+            .to_string_lossy()
+            .to_string()
     };
     // Hashed dirs that resolved to a different original name get cleaned up
     // after decryption. Dirs added by the user after encryption resolve to
@@ -385,41 +423,50 @@ fn decrypt_folder_impl(
         // (stored_name = full hashed relative path). Legacy plaintext map
         // files and extension-stripping are only fallbacks for folders
         // encrypted by older versions.
-        let (original_rel_path, expected_plain_sha256) = match database.get_latest_encrypted_file_by_stored_name(fingerprint, &rel_str)? {
-            Some(rec) => (PathBuf::from(rec.stored_rel_path), rec.plain_sha256.clone()),
-            None => match database.get_latest_encrypted_file_by_stored_basename(fingerprint, &file_name)? {
-                // File was moved to a different folder: keep it in its
-                // current (unhashed) parent, restore original basename.
-                Some(rec) => {
-                    let expected = rec.plain_sha256.clone();
-                    let original_basename = Path::new(&rec.stored_rel_path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| file_name.clone());
-                    let current_parent: PathBuf = rel_path
-                        .parent()
-                        .map(|p| {
-                            p.components()
-                                .map(|c| resolve_component(&c.as_os_str().to_string_lossy()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    (current_parent.join(original_basename), expected)
-                }
-                None => (
-                    rename_map
-                        .get(&rel_str)
-                        .or_else(|| rename_map.get(&file_name))
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| unhash_rel_path(rel_path, &ext)),
-                    None,
-                ),
-            },
-        };
+        let (original_rel_path, expected_plain_sha256) =
+            match database.get_latest_encrypted_file_by_stored_name(fingerprint, &rel_str)? {
+                Some(rec) => (PathBuf::from(rec.stored_rel_path), rec.plain_sha256.clone()),
+                None => match database
+                    .get_latest_encrypted_file_by_stored_basename(fingerprint, &file_name)?
+                {
+                    // File was moved to a different folder: keep it in its
+                    // current (unhashed) parent, restore original basename.
+                    Some(rec) => {
+                        let expected = rec.plain_sha256.clone();
+                        let original_basename = Path::new(&rec.stored_rel_path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| file_name.clone());
+                        let current_parent: PathBuf = rel_path
+                            .parent()
+                            .map(|p| {
+                                p.components()
+                                    .map(|c| resolve_component(&c.as_os_str().to_string_lossy()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (current_parent.join(original_basename), expected)
+                    }
+                    None => (
+                        rename_map
+                            .get(&rel_str)
+                            .or_else(|| rename_map.get(&file_name))
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| unhash_rel_path(rel_path, &ext)),
+                        None,
+                    ),
+                },
+            };
 
         if !is_safe_rel_path(&original_rel_path) {
-            eprintln!("ERROR: unsafe restored path {:?} for {:?}", original_rel_path, src_path);
-            result.failed_files.push((src_path.to_path_buf(), format!("unsafe restored path: {}", original_rel_path.display())));
+            eprintln!(
+                "ERROR: unsafe restored path {:?} for {:?}",
+                original_rel_path, src_path
+            );
+            result.failed_files.push((
+                src_path.to_path_buf(),
+                format!("unsafe restored path: {}", original_rel_path.display()),
+            ));
             continue;
         }
 
@@ -449,20 +496,40 @@ fn decrypt_folder_impl(
                 };
                 if !hash_ok {
                     std::fs::remove_file(&tmp_path).ok();
-                    result.failed_files.push((src_path.to_path_buf(), "plaintext SHA-256 mismatch (truncated or corrupt)".into()));
+                    result.failed_files.push((
+                        src_path.to_path_buf(),
+                        "plaintext SHA-256 mismatch (truncated or corrupt)".into(),
+                    ));
+                    continue;
+                }
+                // Never clobber an existing destination (incl. broken
+                // symlinks): rename would silently replace it on Unix.
+                if std::fs::symlink_metadata(&dst_path).is_ok() {
+                    std::fs::remove_file(&tmp_path).ok();
+                    result
+                        .failed_files
+                        .push((src_path.to_path_buf(), "destination already exists".into()));
                     continue;
                 }
                 if let Err(e) = std::fs::rename(&tmp_path, &dst_path) {
                     std::fs::remove_file(&tmp_path).ok();
-                    result.failed_files.push((src_path.to_path_buf(), format!("rename into place failed: {}", e)));
+                    result.failed_files.push((
+                        src_path.to_path_buf(),
+                        format!("rename into place failed: {}", e),
+                    ));
                     continue;
                 }
-                if let Err(e) = std::fs::remove_file(src_path) {
-                    eprintln!("WARNING: Failed to delete encrypted file {:?}: {}", src_path, e);
-                }
+                let _ = fsync_parent_dir(&dst_path);
 
-                // Record in database - update state to decrypted
-                let node_id = database.get_or_create_node_path(vault_id, Some(root_node_id), &original_rel_path, "file")?;
+                // Record in database - update state to decrypted BEFORE
+                // deleting the encrypted source (mirrors encrypt ordering:
+                // durable metadata precedes source deletion).
+                let node_id = database.get_or_create_node_path(
+                    vault_id,
+                    Some(root_node_id),
+                    &original_rel_path,
+                    "file",
+                )?;
                 let rel_path_str = rel_path.to_string_lossy().to_string();
                 database.record_encrypted_file_v2(
                     node_id,
@@ -474,13 +541,21 @@ fn decrypt_folder_impl(
                     fingerprint,
                     computed_hash.as_deref(),
                 )?;
+                if let Err(e) = std::fs::remove_file(src_path) {
+                    eprintln!(
+                        "WARNING: Failed to delete encrypted file {:?}: {}",
+                        src_path, e
+                    );
+                }
 
                 result.processed_files += 1;
                 result.bytes_processed += entry.size;
             }
             Err(e) => {
                 std::fs::remove_file(&tmp_path).ok();
-                result.failed_files.push((src_path.to_path_buf(), e.to_string()));
+                result
+                    .failed_files
+                    .push((src_path.to_path_buf(), e.to_string()));
             }
         }
     }
@@ -509,9 +584,23 @@ pub fn decrypt_folder(
     cancel: Arc<AtomicBool>,
 ) -> Result<OperationResult> {
     let private_key = session.private_key()?;
-    let fingerprint = session.key_fingerprint().ok_or(crate::error::XyrisError::NotInitialized)?;
-    let database = session.database().ok_or(crate::error::XyrisError::NotInitialized)?;
-    decrypt_folder_impl(&private_key, &fingerprint, &database, src, dst, NEW_EXT, cb, cb_ctx, cancel)
+    let fingerprint = session
+        .key_fingerprint()
+        .ok_or(crate::error::XyrisError::NotInitialized)?;
+    let database = session
+        .database()
+        .ok_or(crate::error::XyrisError::NotInitialized)?;
+    decrypt_folder_impl(
+        &private_key,
+        &fingerprint,
+        &database,
+        src,
+        dst,
+        NEW_EXT,
+        cb,
+        cb_ctx,
+        cancel,
+    )
 }
 
 /// Record a single-file encrypt/decrypt in the session DB (if unlocked with
@@ -527,17 +616,42 @@ fn record_single_operation(
     plain_sha256: Option<&str>,
 ) {
     let result = (|| -> Result<()> {
-        let vault_id = database.create_vault(fingerprint, &vault_root.to_string_lossy(), "encrypting")?;
-        let root_name = vault_root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let vault_id =
+            database.create_vault(fingerprint, &vault_root.to_string_lossy(), "encrypting")?;
+        let root_name = vault_root
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         let root_node_id = database.create_node(vault_id, None, "dir", &root_name)?;
-        let node_id = database.get_or_create_node_path(vault_id, Some(root_node_id), Path::new(original_name), "file")?;
-        database.record_encrypted_file_v2(node_id, vault_id, stored_name, original_name, size, state, fingerprint, plain_sha256)?;
-        let final_status = if state == "encrypted" { "complete" } else { "decrypted" };
+        let node_id = database.get_or_create_node_path(
+            vault_id,
+            Some(root_node_id),
+            Path::new(original_name),
+            "file",
+        )?;
+        database.record_encrypted_file_v2(
+            node_id,
+            vault_id,
+            stored_name,
+            original_name,
+            size,
+            state,
+            fingerprint,
+            plain_sha256,
+        )?;
+        let final_status = if state == "encrypted" {
+            "complete"
+        } else {
+            "decrypted"
+        };
         database.update_vault(vault_id, final_status, Some(now()))?;
         Ok(())
     })();
     if let Err(e) = result {
-        eprintln!("WARNING: failed to record single-file operation in DB: {}", e);
+        eprintln!(
+            "WARNING: failed to record single-file operation in DB: {}",
+            e
+        );
     }
 }
 
@@ -565,11 +679,27 @@ pub fn encrypt_single(
     let plain_sha256 = hash_file_sha256(src).ok();
     let result = encrypt_file_streaming(src, dst, &public_key, &mut file_progress);
     if result.is_ok() {
-        if let (Some(fingerprint), Some(database)) = (session.key_fingerprint(), session.database()) {
-            let stored_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let original_name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if let (Some(fingerprint), Some(database)) = (session.key_fingerprint(), session.database())
+        {
+            let stored_name = dst
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let original_name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             let vault_root = dst.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            record_single_operation(&fingerprint, &database, &vault_root, &stored_name, &original_name, size, "encrypted", plain_sha256.as_deref());
+            record_single_operation(
+                &fingerprint,
+                &database,
+                &vault_root,
+                &stored_name,
+                &original_name,
+                size,
+                "encrypted",
+                plain_sha256.as_deref(),
+            );
         }
     }
     result
@@ -599,10 +729,25 @@ where
         progress(current, total, &src_owned);
     });
     if result.is_ok() {
-        let stored_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let original_name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let stored_name = dst
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let original_name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         let vault_root = dst.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        record_single_operation(fingerprint, database, &vault_root, &stored_name, &original_name, size, "encrypted", plain_sha256.as_deref());
+        record_single_operation(
+            fingerprint,
+            database,
+            &vault_root,
+            &stored_name,
+            &original_name,
+            size,
+            "encrypted",
+            plain_sha256.as_deref(),
+        );
     }
     result
 }
@@ -621,7 +766,10 @@ fn decrypt_atomic<F>(
 where
     F: FnMut(u64, u64),
 {
-    let file_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let file_name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
     let tmp_path = dst.with_file_name(format!(".{}.tmp{}", file_name, std::process::id()));
     if let Err(e) = decrypt_file_streaming(src, &tmp_path, private_key, progress) {
         std::fs::remove_file(&tmp_path).ok();
@@ -636,11 +784,26 @@ where
             ));
         }
     }
+    if std::fs::symlink_metadata(dst).is_ok() {
+        std::fs::remove_file(&tmp_path).ok();
+        return Err(crate::error::XyrisError::Crypto(
+            "destination already exists".into(),
+        ));
+    }
     if let Err(e) = std::fs::rename(&tmp_path, dst) {
         std::fs::remove_file(&tmp_path).ok();
         return Err(e.into());
     }
+    let _ = fsync_parent_dir(dst);
     Ok(computed)
+}
+
+fn fsync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let parent: &Path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(parent)?.sync_all()
 }
 
 pub fn decrypt_single(
@@ -665,7 +828,10 @@ pub fn decrypt_single(
     let (fingerprint, database) = (session.key_fingerprint(), session.database());
     let expected_hash = match (&fingerprint, &database) {
         (Some(fp), Some(db)) => {
-            let stored = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let stored = src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             db.get_latest_encrypted_file_by_stored_basename(fp, &stored)
                 .ok()
                 .flatten()
@@ -673,13 +839,34 @@ pub fn decrypt_single(
         }
         _ => None,
     };
-    let result = decrypt_atomic(src, dst, &private_key, expected_hash.as_deref(), &mut file_progress);
+    let result = decrypt_atomic(
+        src,
+        dst,
+        &private_key,
+        expected_hash.as_deref(),
+        &mut file_progress,
+    );
     if let Ok(computed_hash) = &result {
         if let (Some(fp), Some(db)) = (&fingerprint, &database) {
-            let stored_name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let original_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let stored_name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let original_name = dst
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             let vault_root = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-            record_single_operation(fp, db, &vault_root, &stored_name, &original_name, size, "decrypted", computed_hash.as_deref());
+            record_single_operation(
+                fp,
+                db,
+                &vault_root,
+                &stored_name,
+                &original_name,
+                size,
+                "decrypted",
+                computed_hash.as_deref(),
+            );
         }
     }
     result.map(|_| ())
@@ -701,21 +888,42 @@ where
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let stored_basename = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let stored_basename = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
     let expected_hash = database
         .get_latest_encrypted_file_by_stored_basename(fingerprint, &stored_basename)
         .ok()
         .flatten()
         .and_then(|rec| rec.plain_sha256);
     let src_owned = src.to_path_buf();
-    let result = decrypt_atomic(src, dst, private_key, expected_hash.as_deref(), &mut |current: u64, total: u64| {
-        progress(current, total, &src_owned);
-    });
+    let result = decrypt_atomic(
+        src,
+        dst,
+        private_key,
+        expected_hash.as_deref(),
+        &mut |current: u64, total: u64| {
+            progress(current, total, &src_owned);
+        },
+    );
     if let Ok(computed_hash) = &result {
         let stored_name = stored_basename.clone();
-        let original_name = dst.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let original_name = dst
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         let vault_root = src.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        record_single_operation(fingerprint, database, &vault_root, &stored_name, &original_name, size, "decrypted", computed_hash.as_deref());
+        record_single_operation(
+            fingerprint,
+            database,
+            &vault_root,
+            &stored_name,
+            &original_name,
+            size,
+            "decrypted",
+            computed_hash.as_deref(),
+        );
     }
     result.map(|_| ())
 }
@@ -724,12 +932,7 @@ struct ProgressCallback {
     f: Box<dyn FnMut(u64, u64, &Path) + Send + 'static>,
 }
 
-extern "C" fn c_progress_wrapper(
-    ctx: *mut c_void,
-    current: u64,
-    total: u64,
-    path: *const c_char,
-) {
+extern "C" fn c_progress_wrapper(ctx: *mut c_void, current: u64, total: u64, path: *const c_char) {
     let path = unsafe { std::ffi::CStr::from_ptr(path).to_str().unwrap_or("") };
     let data = unsafe { &mut *(ctx as *mut ProgressCallback) };
     (data.f)(current, total, Path::new(path));
@@ -753,12 +956,24 @@ where
     F: FnMut(u64, u64, &Path) + Send + 'static,
 {
     let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let progress_box = Box::new(ProgressCallback { f: Box::new(progress) });
+    let progress_box = Box::new(ProgressCallback {
+        f: Box::new(progress),
+    });
     let progress_ptr = Box::into_raw(progress_box) as *mut c_void;
 
     let c_progress: Option<CProgressCallback> = Some(c_progress_wrapper);
 
-    let result = encrypt_folder_impl(public_key, fingerprint, database, src, dst, ext, c_progress, progress_ptr, cancel);
+    let result = encrypt_folder_impl(
+        public_key,
+        fingerprint,
+        database,
+        src,
+        dst,
+        ext,
+        c_progress,
+        progress_ptr,
+        cancel,
+    );
 
     let _ = unsafe { Box::from_raw(progress_ptr as *mut ProgressCallback) };
     result
@@ -780,12 +995,24 @@ where
     F: FnMut(u64, u64, &Path) + Send + 'static,
 {
     let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    let progress_box = Box::new(ProgressCallback { f: Box::new(progress) });
+    let progress_box = Box::new(ProgressCallback {
+        f: Box::new(progress),
+    });
     let progress_ptr = Box::into_raw(progress_box) as *mut c_void;
 
     let c_progress: Option<CProgressCallback> = Some(c_progress_wrapper);
 
-    let result = decrypt_folder_impl(private_key, fingerprint, database, src, dst, ext, c_progress, progress_ptr, cancel);
+    let result = decrypt_folder_impl(
+        private_key,
+        fingerprint,
+        database,
+        src,
+        dst,
+        ext,
+        c_progress,
+        progress_ptr,
+        cancel,
+    );
 
     let _ = unsafe { Box::from_raw(progress_ptr as *mut ProgressCallback) };
     result
@@ -803,6 +1030,30 @@ mod tests {
         assert!(!is_safe_rel_path(Path::new("sub/../../evil.txt")));
         assert!(!is_safe_rel_path(Path::new("/etc/passwd")));
         assert!(!is_safe_rel_path(Path::new("")));
+    }
+
+    #[test]
+    fn decrypt_atomic_never_clobbers_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let (priv_key, pub_key) = crate::crypto::keys::generate_rsa_keypair(2048).unwrap();
+        let plain = dir.path().join("plain.txt");
+        let enc = dir.path().join("plain.txt.ciphernest");
+        std::fs::write(&plain, b"payload").unwrap();
+        crate::crypto::hybrid::encrypt_file_streaming(&plain, &enc, &pub_key, &mut |_, _| {})
+            .unwrap();
+        let dst = dir.path().join("out.txt");
+        std::fs::write(&dst, b"keep me").unwrap();
+        let mut progress = |_, _: u64| {};
+        let r = decrypt_atomic(&enc, &dst, &priv_key, None, &mut progress);
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"keep me");
+        // No temp leftovers beside the destination.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
     }
 
     #[test]

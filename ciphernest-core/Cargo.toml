@@ -32,7 +32,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 # Database
-rusqlite = { version = "0.31", features = ["bundled-sqlcipher", "modern_sqlite"] }
+rusqlite = { version = "0.31", features = ["bundled-sqlcipher", "modern_sqlite", "backup"] }
 hkdf = "0.12"
 
 # FFI

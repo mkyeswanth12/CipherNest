@@ -337,6 +337,152 @@ pub async fn run_list(
     Ok(())
 }
 
+/// Migration command modes (`ciphernest migrate [...]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrateMode {
+    Migrate,
+    Resume,
+    Rollback,
+    CleanupBackup,
+}
+
+/// Exit codes for `ciphernest migrate`: 0 success, 2 user cancellation,
+/// 3 invalid input, 4 authentication failure, 5 migration failure,
+/// 6 recovery required, 7 cleanup refused.
+fn migrate_exit_code(e: &ciphernest::db::MigrateError) -> i32 {
+    use ciphernest::db::MigrateError as E;
+    match e {
+        E::AuthFailed => 4,
+        E::InvalidInput(_) => 3,
+        E::RecoveryRequired(_) => 6,
+        E::CleanupRefused(_) => 7,
+        E::Migration(_) => 5,
+    }
+}
+
+fn confirm_cleanup_backup() -> Result<bool> {
+    use std::io::Write;
+    if !atty::is(atty::Stream::Stdin) {
+        // Non-TTY: confirmation is the second stdin line (first is the
+        // passphrase, via the shared cached line reader). With
+        // --passphrase-stdin the whole stdin was already consumed as the
+        // passphrase, so this fails closed (cancelled).
+        let lines = get_stdin_lines();
+        return Ok(lines.get(1).map(|s| s.trim() == "delete").unwrap_or(false));
+    }
+    print!("Type 'delete' to permanently delete the legacy backup: ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("Failed to read confirmation")?;
+    Ok(line.trim() == "delete")
+}
+
+/// Explicit v1 → v2 migration orchestration. Normal unlock never migrates;
+/// this command is the only entry point. Returns a process exit code.
+pub async fn run_migrate(
+    key_path: &Path,
+    passphrase: Option<String>,
+    mode: MigrateMode,
+) -> Result<i32> {
+    let passphrase = get_passphrase(passphrase).await?;
+    let key_buf = key_path.to_path_buf();
+
+    match mode {
+        MigrateMode::Migrate | MigrateMode::Resume => {
+            let key_clone = key_buf.clone();
+            let pass_clone = passphrase.clone();
+            let resume = mode == MigrateMode::Resume;
+            let result = tokio::task::spawn_blocking(move || {
+                if resume {
+                    ciphernest::db::resume_migration(&key_clone, Some(&pass_clone))
+                } else {
+                    ciphernest::db::migrate_vault(&key_clone, Some(&pass_clone))
+                }
+            })
+            .await
+            .context("migration task failed")?;
+            match result {
+                Ok(outcome) => {
+                    if outcome.already_v2 {
+                        println!("Database is already migrated to v2 (vmk-v2).");
+                    } else if outcome.resumed {
+                        println!("Migration resumed and completed successfully.");
+                    } else {
+                        println!("Migration completed successfully (v1 → v2).");
+                    }
+                    println!(
+                        "Legacy backup retained at: {}",
+                        outcome.backup_path.display()
+                    );
+                    println!("The backup is deleted only via an explicit `ciphernest migrate --cleanup-backup` run.");
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("Migration failed: {e}");
+                    if let ciphernest::db::MigrateError::RecoveryRequired(c) = &e {
+                        eprintln!("Recovery classification: {:?} — {}", c.action, c.reason);
+                        eprintln!("All artifacts preserved. Re-run `ciphernest migrate --resume` or `ciphernest migrate --rollback` if safe, or recover manually per KEY_MIGRATION_PLAN.md.");
+                    }
+                    Ok(migrate_exit_code(&e))
+                }
+            }
+        }
+        MigrateMode::Rollback => {
+            let key_clone = key_buf.clone();
+            let pass_clone = passphrase.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                ciphernest::db::rollback_vault(&key_clone, Some(&pass_clone))
+            })
+            .await
+            .context("rollback task failed")?;
+            match result {
+                Ok(report) => {
+                    println!("Rollback completed.");
+                    println!("  VMK envelope removed: {}", report.envelope_removed);
+                    if let Some(p) = &report.preserved_v2_path {
+                        println!("  Displaced v2 database preserved at: {}", p.display());
+                    }
+                    println!("The legacy backup was NOT deleted; it remains the authoritative v1 database copy.");
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("Rollback failed: {e}");
+                    Ok(migrate_exit_code(&e))
+                }
+            }
+        }
+        MigrateMode::CleanupBackup => {
+            if !confirm_cleanup_backup()? {
+                println!("Cleanup cancelled; legacy backup retained.");
+                return Ok(2);
+            }
+            let key_clone = key_buf.clone();
+            let pass_clone = passphrase.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                ciphernest::db::cleanup_legacy_backup(&key_clone, Some(&pass_clone), true)
+            })
+            .await
+            .context("cleanup task failed")?;
+            match result {
+                Ok(outcome) => {
+                    if outcome.already_cleaned {
+                        println!("Legacy backup was already cleaned up.");
+                    } else {
+                        println!("Legacy backup deleted: {}", outcome.backup_path.display());
+                    }
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("Backup cleanup refused/failed: {e}");
+                    Ok(migrate_exit_code(&e))
+                }
+            }
+        }
+    }
+}
+
 use std::sync::Mutex;
 
 static STDIN_LINES: Mutex<Option<Vec<String>>> = Mutex::new(None);
@@ -397,6 +543,30 @@ mod tests {
             failed_files: failed,
             bytes_processed: 0,
         }
+    }
+
+    #[test]
+    fn migrate_exit_codes_distinguish_outcomes() {
+        use ciphernest::db::{
+            MigrateError, MigrationError, RecoveryAction, RecoveryClassification,
+        };
+        assert_eq!(migrate_exit_code(&MigrateError::AuthFailed), 4);
+        assert_eq!(
+            migrate_exit_code(&MigrateError::InvalidInput("x".into())),
+            3
+        );
+        assert_eq!(
+            migrate_exit_code(&MigrateError::RecoveryRequired(RecoveryClassification {
+                action: RecoveryAction::InconsistentState,
+                reason: "test",
+            })),
+            6
+        );
+        assert_eq!(migrate_exit_code(&MigrateError::CleanupRefused("test")), 7);
+        assert_eq!(
+            migrate_exit_code(&MigrateError::Migration(MigrationError::Locked)),
+            5
+        );
     }
 
     #[test]

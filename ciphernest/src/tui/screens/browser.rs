@@ -451,8 +451,10 @@ impl BrowserScreen {
         crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
         crossterm::terminal::disable_raw_mode()?;
 
-        // Run mpv
+        // Run mpv with volume 20% and window at 50% size
         let status = std::process::Command::new("mpv")
+            .arg("--volume=20")
+            .arg("--autofit=50%")
             .arg(path)
             .status();
 

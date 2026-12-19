@@ -1,7 +1,7 @@
 use crate::error::{Result, XyrisError};
 use pkcs8::der::pem::LineEnding;
 use pkcs8::der::EncodePem;
-use pkcs8::{PrivateKeyInfo, DecodePrivateKey, EncodePrivateKey, DecodePublicKey};
+use pkcs8::{PrivateKeyInfo, DecodePrivateKey, EncodePrivateKey, DecodePublicKey, EncodePublicKey};
 use pkcs5::pbes2;
 use rand::RngCore;
 use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
@@ -64,6 +64,16 @@ impl PrivateKey {
             .map_err(|_| XyrisError::InvalidPassphrase)
     }
 
+    /// OAEP decrypt with an associated label. The label is part of the
+    /// OAEP encoding: decryption only succeeds if the exact same label
+    /// was used at encryption time.
+    pub fn decrypt_oaep_labeled(&self, ciphertext: &[u8], label: &str) -> Result<Vec<u8>> {
+        let padding = Oaep::new_with_label::<sha2::Sha256, _>(label);
+        self.inner
+            .decrypt(padding, ciphertext)
+            .map_err(|_| XyrisError::InvalidPassphrase)
+    }
+
     pub fn size(&self) -> usize {
         PublicKeyParts::size(&self.inner)
     }
@@ -98,6 +108,30 @@ impl PublicKey {
         self.inner
             .encrypt(&mut rng, padding, plaintext)
             .map_err(|e| XyrisError::Crypto(e.to_string()))
+    }
+
+    /// OAEP encrypt with an associated label (see `decrypt_oaep_labeled`).
+    pub fn encrypt_oaep_labeled(&self, plaintext: &[u8], label: &str) -> Result<Vec<u8>> {
+        let mut rng = rand::rngs::OsRng;
+        let padding = Oaep::new_with_label::<sha2::Sha256, _>(label);
+        self.inner
+            .encrypt(&mut rng, padding, plaintext)
+            .map_err(|e| XyrisError::Crypto(e.to_string()))
+    }
+
+    /// Stable **public-key** identifier: first 16 bytes of SHA-256(SPKI DER),
+    /// hex-ready raw bytes. This is used as the VMK envelope key-id because
+    /// wrapping only has the public key. It is a separate identifier and is
+    /// deliberately *not* the existing database fingerprint
+    /// (`db::metadata::compute_fingerprint`), which hashes the *private* key
+    /// PKCS#8 DER — do not conflate the two.
+    pub fn fingerprint(&self) -> [u8; 16] {
+        use sha2::{Digest, Sha256};
+        let der = self.inner.to_public_key_der().expect("SPKI serialization cannot fail");
+        let hash = Sha256::digest(&der);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&hash[..16]);
+        out
     }
 
     pub fn size(&self) -> usize {

@@ -3,7 +3,8 @@ pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS schema_meta (
     version INTEGER PRIMARY KEY DEFAULT 2,
     key_fingerprint TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    db_scheme TEXT
 );
 
 -- Key metadata (unchanged)

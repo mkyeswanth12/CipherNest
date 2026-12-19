@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 pub struct Database {
     conn: Mutex<Connection>,
@@ -48,13 +48,27 @@ impl Database {
     /// Uses HKDF-SHA256(IKM = PKCS#8 DER of PrivateKey, info = "ciphernest/sqlcipher/v1", len=32)
     /// to derive a 256-bit raw key for SQLCipher's `PRAGMA key = "x'...'"` mode.
     pub fn open_encrypted(path: &Path, private_key: &PrivateKey) -> Result<Self> {
+        // Compute fingerprint for schema_meta
+        let fingerprint = compute_fingerprint(private_key);
+
+        // v1 derivation (unchanged, shared with the migration executor).
+        let derived = Self::derive_v1_db_key(private_key)?;
+        let bits = private_key.size() * 8;
+        let conn = Self::open_with_derived_key(path, &derived, &fingerprint, bits, false)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Legacy v1 derivation, byte-for-byte as previously inlined in
+    /// `open_encrypted`: HKDF-SHA256(IKM = PKCS#8 DER, salt = None,
+    /// info = "ciphernest/sqlcipher/v1", L = 32). Shared so the migration
+    /// executor opens the source through exactly the same derivation.
+    pub(crate) fn derive_v1_db_key(private_key: &PrivateKey) -> Result<Zeroizing<[u8; 32]>> {
         // Derive the SQLCipher key from the RSA private key's PKCS#8 DER
         let der = private_key.inner().to_pkcs8_der()
             .map_err(|e| XyrisError::Crypto(format!("Failed to serialize key: {}", e)))?;
         let ikm = der.as_bytes();
-
-        // Compute fingerprint for schema_meta
-        let fingerprint = compute_fingerprint(private_key);
 
         // HKDF-SHA256 with fixed info string
         use hkdf::Hkdf;
@@ -63,11 +77,71 @@ impl Database {
         let mut okm = [0u8; 32];
         hk.expand(b"ciphernest/sqlcipher/v1", &mut okm)
             .map_err(|e| XyrisError::Crypto(format!("HKDF expand failed: {}", e)))?;
+        Ok(Zeroizing::new(okm))
+    }
 
-        // Convert to hex for PRAGMA key = "x'...'"
-        let key_hex = hex::encode(okm);
-        // Zeroize the raw key immediately after hex encoding
-        okm.zeroize();
+    /// Open a keyed connection with the production cipher settings, without
+    /// the schema/metadata writes `open_with_derived_key` performs. Used by
+    /// the migration executor for read-only source access and for the
+    /// fresh shadow destination. The hex key string is held in a
+    /// `Zeroizing<String>` for the duration of the `PRAGMA key` call.
+    pub(crate) fn open_derived_connection(
+        path: &Path,
+        derived_key: &Zeroizing<[u8; 32]>,
+        read_only: bool,
+    ) -> Result<Connection> {
+        let flags = if read_only {
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+        };
+        let conn = Connection::open_with_flags(path, flags)?;
+        let key_hex = Zeroizing::new(hex::encode(&derived_key[..]));
+        conn.execute_batch(&format!(
+            "PRAGMA key = \"x'{}'\";\
+             PRAGMA cipher_page_size = 4096;\
+             PRAGMA cipher_hmac_algorithm = HMAC_SHA512;\
+             PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;\
+             PRAGMA foreign_keys = ON;\
+             PRAGMA secure_delete = ON;",
+            &*key_hex
+        ))?;
+        Ok(conn)
+    }
+
+    /// Open an SQLCipher database with a VMK-derived (v2) key: the caller
+    /// supplies the 32-byte output of `crypto::vmk::derive_vmk_db_key`.
+    /// The database is verified readable before this returns. Existing
+    /// databases are never modified in format by this constructor beyond
+    /// the same schema/metadata initialization `open_encrypted` performs.
+    pub fn open_encrypted_vmk(
+        path: &Path,
+        derived_key: &Zeroizing<[u8; 32]>,
+        fingerprint: &str,
+        bits: usize,
+    ) -> Result<Self> {
+        let conn = Self::open_with_derived_key(path, derived_key, fingerprint, bits, true)?;
+        // Verified read: with a wrong derived key, SQLCipher fails here
+        // (or earlier during schema initialization above).
+        conn.query_row("SELECT version FROM schema_meta LIMIT 1", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Shared opening tail for v1 and v2 derived keys: `0600`, raw-key
+    /// `PRAGMA key = "x'<hex>'"` (hex held in a `Zeroizing<String>` wiped
+    /// on drop), explicit SQLCipher settings, schema, and key metadata.
+    fn open_with_derived_key(
+        path: &Path,
+        derived_key: &Zeroizing<[u8; 32]>,
+        fingerprint: &str,
+        bits: usize,
+        v2_scheme: bool,
+    ) -> Result<Connection> {
+        let key_hex = Zeroizing::new(hex::encode(&derived_key[..]));
 
         let conn = Connection::open(path)?;
 
@@ -80,7 +154,7 @@ impl Database {
 
         // Set the encryption key BEFORE any other operation (including schema creation)
         // Use raw key mode: PRAGMA key = "x'hex'"
-        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", key_hex))?;
+        conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", &*key_hex))?;
         
         // Explicit SQLCipher v4 settings (matching defaults, stated for clarity)
         conn.execute_batch(
@@ -98,23 +172,78 @@ impl Database {
         conn.execute_batch(SCHEMA)?;
         Self::migrate_plain_sha256_column(&conn)?;
 
-        // Initialize schema_meta with version and key fingerprint
-        let conn_lock = conn;
-        conn_lock.execute(
-            "INSERT OR REPLACE INTO schema_meta (version, key_fingerprint, created_at) VALUES (?, ?, ?)",
-            params![SCHEMA_VERSION, fingerprint, Self::now()],
-        )?;
+        // Database scheme marker: additive `db_scheme` column. A v2 open
+        // ensures the column exists and contains 'vmk-v2' (unknown markers
+        // fail closed); a v1 open never adds or alters it. The upsert below
+        // must preserve the marker — a plain INSERT OR REPLACE without the
+        // column would reset it to NULL.
+        let has_scheme_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(schema_meta)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "db_scheme")
+        };
+        let existing_marker: Option<String> = if has_scheme_col {
+            conn.query_row("SELECT db_scheme FROM schema_meta LIMIT 1", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let marker_to_write: Option<String> = if v2_scheme {
+            match existing_marker.as_deref() {
+                Some("vmk-v2") => Some("vmk-v2".to_string()),
+                Some(other) => {
+                    return Err(XyrisError::Crypto(format!(
+                        "unrecognized db_scheme marker: {other}"
+                    )))
+                }
+                None => {
+                    if !has_scheme_col {
+                        conn.execute_batch(
+                            "ALTER TABLE schema_meta ADD COLUMN db_scheme TEXT;",
+                        )?;
+                    }
+                    Some("vmk-v2".to_string())
+                }
+            }
+        } else {
+            existing_marker.clone()
+        };
 
-        // Store key metadata (need format and bits - derive from private key)
-        let bits = private_key.size() * 8; // size() returns bytes, convert to bits
+        // Initialize schema_meta with version and key fingerprint.
+        // ON CONFLICT updates preserve the original created_at (and, on
+        // the marker path, db_scheme is written from marker_to_write):
+        // opening a database must not rewrite creation timestamps.
+        let conn_lock = conn;
+        if has_scheme_col || v2_scheme {
+            conn_lock.execute(
+                "INSERT INTO schema_meta (version, key_fingerprint, created_at, db_scheme) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT(version) DO UPDATE SET key_fingerprint = excluded.key_fingerprint, db_scheme = excluded.db_scheme",
+                params![SCHEMA_VERSION, fingerprint, Self::now(), marker_to_write],
+            )?;
+        } else {
+            conn_lock.execute(
+                "INSERT INTO schema_meta (version, key_fingerprint, created_at) VALUES (?, ?, ?) \
+                 ON CONFLICT(version) DO UPDATE SET key_fingerprint = excluded.key_fingerprint",
+                params![SCHEMA_VERSION, fingerprint, Self::now()],
+            )?;
+        }
+
+        // Store key metadata (format/bits describe the RSA key whose
+        // fingerprint identifies this database's key metadata). Preserve
+        // the original created_at on conflict, as above.
         conn_lock.execute(
-            "INSERT OR REPLACE INTO key_metadata (fingerprint, format, bits, created_at, label) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO key_metadata (fingerprint, format, bits, created_at, label) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(fingerprint) DO UPDATE SET format = excluded.format, bits = excluded.bits, label = excluded.label",
             params![fingerprint, "PEM", bits as i64, Self::now(), "RSA key"],
         )?;
 
-        Ok(Self {
-            conn: Mutex::new(conn_lock),
-        })
+        Ok(conn_lock)
     }
 
     fn now() -> i64 {
@@ -830,5 +959,37 @@ mod tests {
         let db2_again = Database::open_encrypted(&db_path2, &priv_key);
         assert!(db1_again.is_ok());
         assert!(db2_again.is_ok());
+    }
+
+    #[test]
+    fn test_open_preserves_created_at_timestamps() {
+        let dir = tempdir().unwrap();
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+        let db_path = dir.path().join("test.db");
+        let fp = compute_fingerprint(&priv_key);
+        {
+            let db = Database::open_encrypted(&db_path, &priv_key).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE schema_meta SET created_at = 424242;\
+                 UPDATE key_metadata SET created_at = 434343;",
+            )
+            .unwrap();
+        }
+        // Reopen: upserts must not rewrite the original created_at values.
+        let db = Database::open_encrypted(&db_path, &priv_key).unwrap();
+        let conn = db.conn.lock().unwrap();
+        let s_created: i64 = conn
+            .query_row("SELECT created_at FROM schema_meta", [], |r| r.get(0))
+            .unwrap();
+        let k_created: i64 = conn
+            .query_row(
+                "SELECT created_at FROM key_metadata WHERE fingerprint = ?",
+                params![fp],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(s_created, 424242);
+        assert_eq!(k_created, 434343);
     }
 }

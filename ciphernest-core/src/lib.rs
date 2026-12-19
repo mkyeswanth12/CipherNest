@@ -79,6 +79,46 @@ mod tests {
     }
 
     #[test]
+    fn test_streaming_wrong_key_preserves_existing_destination() {
+        let dir = tempdir().unwrap();
+        let (priv_key, pub_key) = generate_rsa_keypair(2048).unwrap();
+        let (wrong_priv, _) = generate_rsa_keypair(2048).unwrap();
+        let src = dir.path().join("a.txt");
+        let enc = dir.path().join("a.txt.ciphernest");
+        std::fs::write(&src, b"data").unwrap();
+        crate::crypto::hybrid::encrypt_file_streaming(&src, &enc, &pub_key, &mut |_, _| {}).unwrap();
+        let dst = dir.path().join("out.txt");
+        std::fs::write(&dst, b"existing").unwrap();
+        let r =
+            crate::crypto::hybrid::decrypt_file_streaming(&enc, &dst, &wrong_priv, &mut |_, _| {});
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
+        let _ = priv_key;
+    }
+
+    #[test]
+    fn test_streaming_truncation_at_chunk_boundary_characterization() {
+        // KNOWN LIMITATION (format has no total-length/final-chunk marker):
+        // decryption truncated exactly at a chunk boundary succeeds with
+        // partial plaintext at the streaming layer. The operations layer
+        // mitigates via DB plain_sha256 verification. This test pins the
+        // current behavior so a future format change must update it.
+        let dir = tempdir().unwrap();
+        let (priv_key, pub_key) = generate_rsa_keypair(2048).unwrap();
+        let src = dir.path().join("big.bin");
+        let enc = dir.path().join("big.bin.ciphernest");
+        let dec = dir.path().join("big.out");
+        std::fs::write(&src, vec![7u8; 200_000]).unwrap();
+        crate::crypto::hybrid::encrypt_file_streaming(&src, &enc, &pub_key, &mut |_, _| {}).unwrap();
+        let header = 10 + 256 + 12; // magic+ver+len + wrapped(2048-bit) + nonce
+        let truncated = header + 2 * (64 * 1024 + 16);
+        let data = std::fs::read(&enc).unwrap();
+        std::fs::write(&enc, &data[..truncated]).unwrap();
+        crate::crypto::hybrid::decrypt_file_streaming(&enc, &dec, &priv_key, &mut |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&dec).unwrap().len(), 2 * 64 * 1024);
+    }
+
+    #[test]
     fn test_weak_rsa_bits_rejected() {
         assert!(generate_rsa_keypair(1024).is_err());
         assert!(generate_rsa_keypair(2048).is_ok());

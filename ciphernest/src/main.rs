@@ -5,7 +5,7 @@ mod cli;
 mod crypto;
 mod tui;
 
-use cli::{run_encrypt, run_decrypt, run_keygen, run_list, run_status};
+use cli::{run_encrypt, run_decrypt, run_keygen, run_list, run_migrate, run_status, MigrateMode};
 use tui::run_tui;
 
 #[derive(Parser)]
@@ -49,6 +49,21 @@ enum Commands {
     },
     /// Generate/reset RSA key pair at default location
     Keygen,
+    /// Migrate a legacy (v1) vault database to VMK-based v2 encryption.
+    /// Explicit only — normal unlock never migrates. Backup cleanup is a
+    /// separate confirmed operation (--cleanup-backup).
+    Migrate {
+        /// Resume an interrupted migration (requires an existing journal)
+        #[arg(long, conflicts_with_all = ["rollback", "cleanup_backup"])]
+        resume: bool,
+        /// Roll back an interrupted or completed-but-not-cleaned migration
+        #[arg(long, conflicts_with_all = ["resume", "cleanup_backup"])]
+        rollback: bool,
+        /// Delete the retained legacy backup after full re-verification
+        /// and interactive confirmation
+        #[arg(long = "cleanup-backup", conflicts_with_all = ["resume", "rollback"])]
+        cleanup_backup: bool,
+    },
     /// Show session status
     Status,
     /// List encrypted files recorded in the vault database
@@ -89,6 +104,7 @@ fn print_help() {
     println!("    keygen               Generate/reset RSA key pair at default location");
     println!("    status               Show session status");
     println!("    ls [PATH] [-l]       List encrypted files in the vault database");
+    println!("    migrate [--resume|--rollback|--cleanup-backup]  Migrate v1 vault DB to v2 (explicit only; backup cleanup is a separate confirmed step)");
     println!();
     println!("GLOBAL OPTIONS:");
     println!("    -k, --key <PATH>          Path to RSA private key [default: ~/.ssh/ciphernest/keys/ciphernest_rsa_key]");
@@ -118,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
     // Check if no command given (only global flags or no args) -> launch TUI
     // A command is a subcommand like encrypt, decrypt, keygen, status
     let has_command = args.iter().skip(1).any(|a| {
-        !a.starts_with('-') && matches!(a.as_str(), "encrypt" | "decrypt" | "keygen" | "status" | "ls" | "list")
+        !a.starts_with('-') && matches!(a.as_str(), "encrypt" | "decrypt" | "keygen" | "status" | "ls" | "list" | "migrate")
     });
     
     if !has_command {
@@ -164,6 +180,24 @@ async fn main() -> anyhow::Result<()> {
             run_decrypt(&key_path, passphrase, source, destination, &extension).await
         }
         Commands::Keygen => run_keygen().await,
+        Commands::Migrate { resume, rollback, cleanup_backup } => {
+            let mode = if cleanup_backup {
+                MigrateMode::CleanupBackup
+            } else if rollback {
+                MigrateMode::Rollback
+            } else if resume {
+                MigrateMode::Resume
+            } else {
+                MigrateMode::Migrate
+            };
+            match run_migrate(&key_path, passphrase, mode).await {
+                Ok(code) => std::process::exit(code),
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    std::process::exit(5);
+                }
+            }
+        }
         Commands::Status => run_status(&key_path, passphrase).await,
         Commands::List { path, long } => run_list(&key_path, passphrase, path, long).await,
     }
