@@ -510,7 +510,7 @@ async fn get_passphrase(passphrase: Option<String>) -> Result<String> {
     }
     
     // Interactive prompt
-    rpassword::prompt_password("Passphrase: ")
+    rpassword::prompt_password("Passphrase (empty for no passphrase): ")
         .context("Failed to read passphrase")
 }
 
