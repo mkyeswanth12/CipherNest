@@ -159,8 +159,11 @@ impl LoginScreen {
                     return self.attempt_login().await;
                 }
             }
-            KeyCode::Esc | KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Ok(None); // Will quit from main
+            KeyCode::Esc => {
+                return Ok(Some(Screen::Quit));
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Ok(Some(Screen::Quit));
             }
             KeyCode::Backspace => {
                 if self.focused_field == 0 {

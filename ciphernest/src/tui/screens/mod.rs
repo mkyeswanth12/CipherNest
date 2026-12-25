@@ -23,6 +23,7 @@ pub enum Screen {
     KeyManager,
     Settings,
     Status,
+    Quit,
 }
 
 pub trait ScreenImpl {

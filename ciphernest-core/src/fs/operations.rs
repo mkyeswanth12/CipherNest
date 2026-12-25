@@ -67,12 +67,19 @@ fn normalize_ext(ext: &str) -> String {
     format!(".{}", trimmed)
 }
 
-fn hash_filename(filename: &str, ext: &str) -> String {
+/// Deterministic hash stem for a file or directory name (hex `DefaultHasher`
+/// without extension). Used both by folder encryption/decryption and by the
+/// TUI browser to resolve encrypted folder names.
+pub fn hash_name_stem(filename: &str) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     filename.hash(&mut hasher);
-    format!("{:x}{}", hasher.finish(), ext)
+    format!("{:x}", hasher.finish())
+}
+
+fn hash_filename(filename: &str, ext: &str) -> String {
+    format!("{}{}", hash_name_stem(filename), ext)
 }
 
 /// Hash every component of a relative path (directory names and filename),
@@ -460,7 +467,7 @@ fn decrypt_folder_impl(
                 .entry(hash_filename(&name, cand_ext))
                 .or_insert_with(|| name.clone());
         }
-        dir_stem_map.entry(hash_filename(&name, "")).or_insert(name);
+        dir_stem_map.entry(hash_name_stem(&name)).or_insert(name);
     }
     let resolve_component = |comp: &str| -> String {
         if let Some(orig) = dir_name_map.get(comp) {

@@ -185,18 +185,42 @@ pub async fn run_decrypt(
     Ok(())
 }
 
-pub async fn run_keygen() -> Result<()> {
+/// Resolve target `(private_key_path, public_key_path)` for `ciphernest keygen`.
+/// Directory targets (existing directories or paths ending with `/`) receive
+/// `ciphernest_rsa_key` and `ciphernest_rsa_key.pub` inside that directory;
+/// file targets use the given path and append `.pub` for the public key.
+fn resolve_keygen_paths(key_path: &Path) -> (PathBuf, PathBuf) {
+    let raw = key_path.to_string_lossy();
+    let is_dir_target = key_path.is_dir()
+        || raw.ends_with('/')
+        || (cfg!(windows) && raw.ends_with('\\'));
+
+    let priv_path = if is_dir_target {
+        key_path.join("ciphernest_rsa_key")
+    } else {
+        key_path.to_path_buf()
+    };
+
+    let mut pub_os = priv_path.as_os_str().to_os_string();
+    pub_os.push(".pub");
+    let pub_path = PathBuf::from(pub_os);
+    (priv_path, pub_path)
+}
+
+fn keygen_passphrase_prompt(priv_path: &Path) -> String {
+    format!(
+        "Enter passphrase for \"{}\" (empty for no passphrase): ",
+        priv_path.display()
+    )
+}
+
+pub async fn run_keygen(key_path: &Path, passphrase: Option<String>) -> Result<()> {
     use ciphernest::crypto::keys::{generate_rsa_keypair, save_private_key_pem, save_public_key_pem};
-    
-    let priv_path_default = crate::default_key_path_buf();
-    let key_dir = priv_path_default.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("keys"));
-    
-    // Check if key already exists
-    let priv_path = key_dir.join("ciphernest_rsa_key");
-    let pub_path = key_dir.join("ciphernest_rsa_key.pub");
-    
-    if priv_path.exists() {
-        println!("Key already exists. Overwrite? [y/N]: ");
+
+    let (priv_path, pub_path) = resolve_keygen_paths(key_path);
+
+    if priv_path.exists() || pub_path.exists() {
+        println!("Key already exists ({}). Overwrite? [y/N]: ", priv_path.display());
         use std::io::Write;
         std::io::stdout().flush().ok();
         let mut input = String::new();
@@ -206,36 +230,99 @@ pub async fn run_keygen() -> Result<()> {
             return Ok(());
         }
     }
-    
-    // Get passphrase (prompt twice for confirmation)
-    let passphrase = get_passphrase(None).await?;
-    let passphrase2 = get_passphrase_confirm().await?;
-    
-    if passphrase != passphrase2 {
-        anyhow::bail!("Passphrases do not match");
-    }
-    
+
+    // Get passphrase (prompt twice for confirmation when interactive)
+    let prompt = keygen_passphrase_prompt(&priv_path);
+    let passphrase = match passphrase {
+        Some(p) => p,
+        None => {
+            let p1 = get_passphrase_prompted(None, &prompt).await?;
+            let p2 = get_passphrase_confirm().await?;
+            if p1 != p2 {
+                anyhow::bail!("Passphrases do not match");
+            }
+            p1
+        }
+    };
+
     println!("Generating 4096-bit RSA key pair...");
-    
+
     let (priv_key, pub_key) = generate_rsa_keypair(4096)?;
-    
+
+    let key_dir = priv_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir_existed = key_dir.exists();
     fs::create_dir_all(&key_dir).await?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&key_dir, std::fs::Permissions::from_mode(0o700)).await;
+        let default_dir = crate::default_key_path_buf()
+            .parent()
+            .map(|p| p.to_path_buf());
+        if !dir_existed || default_dir.as_deref() == Some(key_dir.as_path()) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&key_dir, std::fs::Permissions::from_mode(0o700)).await;
+        }
     }
 
-    let priv_path = key_dir.join("ciphernest_rsa_key");
-    let pub_path = key_dir.join("ciphernest_rsa_key.pub");
-    
-    save_private_key_pem(&priv_key, &priv_path, Some(&passphrase))?;
+    let pass_opt = (!passphrase.is_empty()).then_some(passphrase.as_str());
+    save_private_key_pem(&priv_key, &priv_path, pass_opt)?;
     save_public_key_pem(&pub_key, &pub_path)?;
-    
+
+    let abs_priv = std::path::absolute(&priv_path).unwrap_or_else(|_| priv_path.clone());
+    let key_name = crate::key_registry::key_name_for_path(&abs_priv);
+    if let Err(e) = crate::key_registry::record_key(
+        &crate::key_registry::registry_path(),
+        &key_name,
+        &abs_priv,
+    ) {
+        eprintln!("Warning: failed to update key registry: {}", e);
+    }
+
     println!("Private key: {}", priv_path.display());
     println!("Public key:  {}", pub_path.display());
-    println!("Private key encrypted with passphrase");
-    
+    if pass_opt.is_some() {
+        println!("Private key encrypted with passphrase");
+    } else {
+        println!("Private key saved without passphrase (unencrypted)");
+    }
+
+    Ok(())
+}
+
+fn format_keygen_list(entries: &[crate::key_registry::KeyRegistryEntry]) -> String {
+    if entries.is_empty() {
+        return "No keys found.".to_string();
+    }
+    let width = entries.iter().map(|e| e.name.len()).max().unwrap_or(4).max(4);
+    let mut lines = Vec::with_capacity(entries.len() + 1);
+    lines.push(format!("{:<width$}  PATH", "NAME", width = width));
+    for entry in entries {
+        let suffix = if Path::new(&entry.path).is_file() {
+            ""
+        } else {
+            " (missing)"
+        };
+        lines.push(format!("{:<width$}  {}{}", entry.name, entry.path, suffix, width = width));
+    }
+    lines.join("\n")
+}
+
+pub async fn run_keygen_list() -> Result<()> {
+    use crate::key_registry::{discover_keys, load_registry, merge_entries, registry_path};
+
+    let default_dir = crate::default_key_path_buf()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("keys"));
+
+    let entries = merge_entries(
+        load_registry(&registry_path()),
+        discover_keys(&default_dir),
+    );
+    println!("{}", format_keygen_list(&entries));
     Ok(())
 }
 
@@ -395,10 +482,11 @@ pub async fn run_migrate(
             let pass_clone = passphrase.clone();
             let resume = mode == MigrateMode::Resume;
             let result = tokio::task::spawn_blocking(move || {
+                let pass_opt = (!pass_clone.is_empty()).then_some(pass_clone.as_str());
                 if resume {
-                    ciphernest::db::resume_migration(&key_clone, Some(&pass_clone))
+                    ciphernest::db::resume_migration(&key_clone, pass_opt)
                 } else {
-                    ciphernest::db::migrate_vault(&key_clone, Some(&pass_clone))
+                    ciphernest::db::migrate_vault(&key_clone, pass_opt)
                 }
             })
             .await
@@ -433,7 +521,8 @@ pub async fn run_migrate(
             let key_clone = key_buf.clone();
             let pass_clone = passphrase.clone();
             let result = tokio::task::spawn_blocking(move || {
-                ciphernest::db::rollback_vault(&key_clone, Some(&pass_clone))
+                let pass_opt = (!pass_clone.is_empty()).then_some(pass_clone.as_str());
+                ciphernest::db::rollback_vault(&key_clone, pass_opt)
             })
             .await
             .context("rollback task failed")?;
@@ -461,7 +550,8 @@ pub async fn run_migrate(
             let key_clone = key_buf.clone();
             let pass_clone = passphrase.clone();
             let result = tokio::task::spawn_blocking(move || {
-                ciphernest::db::cleanup_legacy_backup(&key_clone, Some(&pass_clone), true)
+                let pass_opt = (!pass_clone.is_empty()).then_some(pass_clone.as_str());
+                ciphernest::db::cleanup_legacy_backup(&key_clone, pass_opt, true)
             })
             .await
             .context("cleanup task failed")?;
@@ -498,20 +588,24 @@ fn get_stdin_lines() -> Vec<String> {
     guard.as_ref().unwrap().clone()
 }
 
-async fn get_passphrase(passphrase: Option<String>) -> Result<String> {
+async fn get_passphrase_prompted(passphrase: Option<String>, prompt: &str) -> Result<String> {
     if let Some(p) = passphrase {
         return Ok(p);
     }
-    
+
     // Try stdin if not a TTY
     if !atty::is(atty::Stream::Stdin) {
         let lines = get_stdin_lines();
         return Ok(lines.first().cloned().unwrap_or_default());
     }
-    
+
     // Interactive prompt
-    rpassword::prompt_password("Passphrase (empty for no passphrase): ")
+    rpassword::prompt_password(prompt)
         .context("Failed to read passphrase")
+}
+
+async fn get_passphrase(passphrase: Option<String>) -> Result<String> {
+    get_passphrase_prompted(passphrase, "Passphrase: ").await
 }
 
 async fn get_passphrase_confirm() -> Result<String> {
@@ -524,9 +618,9 @@ async fn get_passphrase_confirm() -> Result<String> {
         }
         return Ok("".to_string());
     }
-    
+
     // Interactive prompt for confirmation
-    rpassword::prompt_password("Confirm passphrase: ")
+    rpassword::prompt_password("Enter same passphrase again: ")
         .context("Failed to read passphrase confirmation")
 }
 
@@ -601,5 +695,94 @@ mod tests {
         assert!(normalize_extension("").is_err());
         assert!(normalize_extension("a/b").is_err());
         assert!(normalize_extension("a b").is_err());
+    }
+
+    #[test]
+    fn resolve_keygen_paths_handles_dirs_and_files() {
+        let dir = std::env::temp_dir().join(format!("ciphernest-keygen-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (priv_dir, pub_dir) = resolve_keygen_paths(&dir);
+        assert_eq!(priv_dir, dir.join("ciphernest_rsa_key"));
+        assert_eq!(pub_dir, dir.join("ciphernest_rsa_key.pub"));
+
+        let trailing = PathBuf::from(format!("{}/", dir.join("newdir").display()));
+        let (priv_trail, pub_trail) = resolve_keygen_paths(&trailing);
+        assert_eq!(priv_trail, trailing.join("ciphernest_rsa_key"));
+        assert_eq!(pub_trail, trailing.join("ciphernest_rsa_key.pub"));
+
+        let custom = dir.join("work.pem");
+        let (priv_file, pub_file) = resolve_keygen_paths(&custom);
+        assert_eq!(priv_file, custom);
+        assert_eq!(pub_file, dir.join("work.pem.pub"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_keygen_list_handles_empty_and_missing() {
+        use crate::key_registry::KeyRegistryEntry;
+
+        assert_eq!(format_keygen_list(&[]), "No keys found.");
+
+        let dir = std::env::temp_dir().join(format!("ciphernest-keygen-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("ciphernest_rsa_key");
+        std::fs::write(&existing, b"k").unwrap();
+        let missing = dir.join("gone_rsa_key");
+
+        let rendered = format_keygen_list(&[
+            KeyRegistryEntry {
+                name: "default".to_string(),
+                path: existing.to_string_lossy().to_string(),
+            },
+            KeyRegistryEntry {
+                name: "gone".to_string(),
+                path: missing.to_string_lossy().to_string(),
+            },
+        ]);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines[0], "NAME     PATH");
+        assert_eq!(lines[1], format!("default  {}", existing.display()));
+        assert_eq!(lines[2], format!("gone     {} (missing)", missing.display()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keygen_passphrase_prompt_includes_target_path() {
+        let prompt = keygen_passphrase_prompt(Path::new("/home/xyris-brain/Desktop/xkey/ciphernest_rsa_key"));
+        assert_eq!(
+            prompt,
+            "Enter passphrase for \"/home/xyris-brain/Desktop/xkey/ciphernest_rsa_key\" (empty for no passphrase): "
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_passphrase_unencrypted_key_unlocks_and_encrypted_key_rejects_empty() {
+        use ciphernest::crypto::keys::{generate_rsa_keypair, save_private_key_pem};
+
+        let dir = std::env::temp_dir().join(format!("ciphernest-empty-pass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (priv_key, _) = generate_rsa_keypair(2048).unwrap();
+        let unenc_path = dir.join("unencrypted_rsa_key");
+        save_private_key_pem(&priv_key, &unenc_path, None).unwrap();
+
+        let mut mgr = SessionManager::new();
+        mgr.unlock(&unenc_path, "").await.unwrap();
+        assert!(mgr.is_unlocked());
+        assert!(mgr.unlock(&unenc_path, "wrong").await.is_err());
+
+        let enc_path = dir.join("encrypted_rsa_key");
+        save_private_key_pem(&priv_key, &enc_path, Some("secret")).unwrap();
+        assert!(mgr.unlock(&enc_path, "").await.is_err());
+        mgr.unlock(&enc_path, "secret").await.unwrap();
+        assert!(mgr.is_unlocked());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -84,7 +84,7 @@ impl StatusScreen {
                 return Ok(Some(Screen::Browser));
             }
             KeyCode::Char('q') | KeyCode::Char('Q') => {
-                return Ok(None);
+                return Ok(Some(Screen::Quit));
             }
             _ => {}
         }

@@ -86,6 +86,7 @@ impl App {
                     Screen::KeyManager => self.key_manager_screen.render(f, chunks[1]),
                     Screen::Settings => self.settings_screen.render(f, chunks[1]),
                     Screen::Status => self.status_screen.render(f, chunks[1]),
+                    Screen::Quit => {}
                 }
             })?;
 
@@ -120,9 +121,14 @@ impl App {
             Screen::KeyManager => self.key_manager_screen.handle_key(key).await?,
             Screen::Settings => self.settings_screen.handle_key(key).await?,
             Screen::Status => self.status_screen.handle_key(key).await?,
+            Screen::Quit => None,
         };
 
         if let Some(screen) = next_screen {
+            if screen == Screen::Quit {
+                self.running = false;
+                return Ok(());
+            }
             self.current_screen = screen;
             // Refresh browser on entry: name maps require an unlocked
             // session, so entries loaded at startup (pre-login) are stale.

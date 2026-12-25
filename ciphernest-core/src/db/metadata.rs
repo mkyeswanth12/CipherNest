@@ -834,6 +834,20 @@ impl Database {
         Ok(names)
     }
 
+    /// Distinct original directory names within a single vault (`kind = 'dir'`).
+    pub fn get_dir_names_for_vault(&self, vault_id: i64) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT original_name FROM nodes WHERE vault_id = ? AND kind = 'dir'"
+        )?;
+        let rows = stmt.query_map(params![vault_id], |row| row.get::<_, String>(0))?;
+        let mut names = Vec::new();
+        for row in rows {
+            names.push(row?);
+        }
+        Ok(names)
+    }
+
     /// Latest encrypted record whose stored name ends with the given
     /// basename (e.g. `abc123.ciphernest` for a file stored as
     /// `dirhash/abc123.ciphernest`). Used when an encrypted file was moved

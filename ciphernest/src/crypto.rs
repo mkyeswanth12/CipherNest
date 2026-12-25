@@ -16,7 +16,8 @@ impl SessionManager {
 
     pub async fn unlock(&mut self, key_path: &Path, passphrase: &str) -> Result<()> {
         let session = Session::new();
-        session.unlock(key_path, Some(passphrase))
+        let pass_opt = (!passphrase.is_empty()).then_some(passphrase);
+        session.unlock(key_path, pass_opt)
             .context("Failed to unlock session - check key path and passphrase")?;
         
         *self.inner.lock().unwrap() = Some(session);

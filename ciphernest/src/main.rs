@@ -3,9 +3,10 @@ use std::path::PathBuf;
 
 mod cli;
 mod crypto;
+mod key_registry;
 mod tui;
 
-use cli::{run_encrypt, run_decrypt, run_keygen, run_list, run_migrate, run_status, MigrateMode};
+use cli::{run_encrypt, run_decrypt, run_keygen, run_keygen_list, run_list, run_migrate, run_status, MigrateMode};
 use tui::run_tui;
 
 #[derive(Parser)]
@@ -47,8 +48,11 @@ enum Commands {
         #[arg(long, default_value = "ciphernest")]
         extension: String,
     },
-    /// Generate/reset RSA key pair at default location
-    Keygen,
+    /// Generate/reset RSA key pair (or list existing keys)
+    Keygen {
+        #[command(subcommand)]
+        action: Option<KeygenCommands>,
+    },
     /// Migrate a legacy (v1) vault database to VMK-based v2 encryption.
     /// Explicit only — normal unlock never migrates. Backup cleanup is a
     /// separate confirmed operation (--cleanup-backup).
@@ -77,6 +81,12 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum KeygenCommands {
+    /// List generated and discovered RSA keys
+    List,
+}
+
 fn default_key_path() -> String {
     default_key_path_buf().to_string_lossy().to_string()
 }
@@ -101,7 +111,8 @@ fn print_help() {
     println!("COMMANDS:");
     println!("    encrypt <SRC> [DST] [--extension EXT]  Encrypt file or folder");
     println!("    decrypt <SRC> [DST] [--extension EXT]  Decrypt file or folder");
-    println!("    keygen               Generate/reset RSA key pair at default location");
+    println!("    keygen               Generate/reset RSA key pair (at -k/--key path, or default)");
+    println!("    keygen list          List generated and discovered RSA keys");
     println!("    status               Show session status");
     println!("    ls [PATH] [-l]       List encrypted files in the vault database");
     println!("    migrate [--resume|--rollback|--cleanup-backup]  Migrate v1 vault DB to v2 (explicit only; backup cleanup is a separate confirmed step)");
@@ -179,7 +190,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Decrypt { source, destination, extension } => {
             run_decrypt(&key_path, passphrase, source, destination, &extension).await
         }
-        Commands::Keygen => run_keygen().await,
+        Commands::Keygen { action: Some(KeygenCommands::List) } => run_keygen_list().await,
+        Commands::Keygen { action: None } => run_keygen(&key_path, passphrase).await,
         Commands::Migrate { resume, rollback, cleanup_backup } => {
             let mode = if cleanup_backup {
                 MigrateMode::CleanupBackup
@@ -200,5 +212,30 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Status => run_status(&key_path, passphrase).await,
         Commands::List { path, long } => run_list(&key_path, passphrase, path, long).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_keygen_variants() {
+        let bare = Cli::try_parse_from(["ciphernest", "keygen"]).unwrap();
+        assert!(matches!(bare.command, Some(Commands::Keygen { action: None })));
+
+        let list = Cli::try_parse_from(["ciphernest", "keygen", "list"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Some(Commands::Keygen { action: Some(KeygenCommands::List) })
+        ));
+
+        let custom_after = Cli::try_parse_from(["ciphernest", "keygen", "-k", "/tmp/x"]).unwrap();
+        assert_eq!(custom_after.key, "/tmp/x");
+        assert!(matches!(custom_after.command, Some(Commands::Keygen { action: None })));
+
+        let custom_before = Cli::try_parse_from(["ciphernest", "-k", "/tmp/x", "keygen"]).unwrap();
+        assert_eq!(custom_before.key, "/tmp/x");
+        assert!(matches!(custom_before.command, Some(Commands::Keygen { action: None })));
     }
 }
