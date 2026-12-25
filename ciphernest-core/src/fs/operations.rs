@@ -214,6 +214,87 @@ fn encrypt_folder_impl(
             std::fs::create_dir_all(parent)?;
         }
 
+        // Symlinks are preserved as links: the encrypted placeholder's
+        // plaintext is the raw target bytes, and symlink_files marks the
+        // node so decryption recreates a link instead of a regular file.
+        // The link itself is only removed after the DB record commits.
+        if entry.is_symlink {
+            let target = entry.link_target.clone().unwrap_or_default();
+            #[cfg(unix)]
+            let target_bytes: Vec<u8> = {
+                use std::os::unix::ffi::OsStrExt;
+                target.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(not(unix))]
+            let target_bytes: Vec<u8> = target.to_string_lossy().as_bytes().to_vec();
+            let plain_sha256 = {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(&target_bytes))
+            };
+            let tmp_plain = std::env::temp_dir().join(format!(
+                ".ciphernest-link-{}-{}",
+                std::process::id(),
+                dst_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            ));
+            let enc_result: Result<()> = (|| {
+                std::fs::write(&tmp_plain, &target_bytes)?;
+                let mut link_progress = |current: u64, total: u64| {
+                    if let Some(cb) = cb {
+                        let c_path = std::ffi::CString::new(src_path.to_string_lossy().as_bytes()).unwrap();
+                        cb(cb_ctx, current, total, c_path.as_ptr());
+                    }
+                };
+                encrypt_file_streaming(&tmp_plain, &dst_path, public_key, &mut link_progress)?;
+                Ok(())
+            })();
+            std::fs::remove_file(&tmp_plain).ok();
+            match enc_result {
+                Ok(_) => {
+                    let rel_path_str = rel_path.to_string_lossy().to_string();
+                    let hashed_rel_str = hashed_rel_path.to_string_lossy().to_string();
+                    let record_result = database
+                        .get_or_create_node_path(vault_id, Some(root_node_id), rel_path, "file")
+                        .and_then(|node_id| {
+                            database.record_encrypted_file_v2(
+                                node_id,
+                                vault_id,
+                                &hashed_rel_str,
+                                &rel_path_str,
+                                target_bytes.len() as u64,
+                                "encrypted",
+                                fingerprint,
+                                Some(&plain_sha256),
+                            )?;
+                            database.record_symlink_file(
+                                node_id,
+                                vault_id,
+                                &target.to_string_lossy(),
+                            )?;
+                            Ok(())
+                        });
+                    match record_result {
+                        Ok(()) => {
+                            std::fs::remove_file(src_path).ok();
+                            result.processed_files += 1;
+                            result.bytes_processed += target_bytes.len() as u64;
+                        }
+                        Err(e) => {
+                            std::fs::remove_file(&dst_path).ok();
+                            result.failed_files.push((
+                                src_path.to_path_buf(),
+                                format!("database record failed: {}", e),
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    std::fs::remove_file(&dst_path).ok();
+                    result.failed_files.push((src_path.to_path_buf(), e.to_string()));
+                }
+            }
+            continue;
+        }
+
         let mut file_progress = |current: u64, total: u64| {
             if let Some(cb) = cb {
                 let c_path = std::ffi::CString::new(src_path.to_string_lossy().as_bytes()).unwrap();
@@ -409,6 +490,39 @@ fn decrypt_folder_impl(
         }
     }
 
+    // Preload this folder's encrypt-vault records once (latest first):
+    // per-file DB lookups over a large encrypted_files table dominated
+    // decrypt time at 23k-file scale. The current decrypt vault itself
+    // is excluded; its rows are inserted during the loop below.
+    let mut vault_roots: Vec<String> = vec![src.to_string_lossy().trim_end_matches('/').to_string()];
+    if let Ok(canon) = std::fs::canonicalize(src) {
+        let c = canon.to_string_lossy().trim_end_matches('/').to_string();
+        if !vault_roots.contains(&c) {
+            vault_roots.push(c);
+        }
+    }
+    let scoped_records = database
+        .get_encrypted_files_for_vault_roots(fingerprint, &vault_roots, vault_id)
+        .unwrap_or_default();
+    let mut scoped_by_name_map: HashMap<
+        String,
+        crate::db::metadata::EncryptedFileRecordV2,
+    > = HashMap::new();
+    let mut scoped_by_basename_map: HashMap<
+        String,
+        crate::db::metadata::EncryptedFileRecordV2,
+    > = HashMap::new();
+    for rec in scoped_records {
+        scoped_by_name_map
+            .entry(rec.stored_name.clone())
+            .or_insert_with(|| rec.clone());
+        if let Some(base) = Path::new(&rec.stored_name).file_name() {
+            scoped_by_basename_map
+                .entry(base.to_string_lossy().to_string())
+                .or_insert(rec);
+        }
+    }
+
     for entry in decryptable {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -420,41 +534,64 @@ fn decrypt_folder_impl(
         let rel_str = rel_path.to_string_lossy().to_string();
 
         // Recover the original relative path from the database first
-        // (stored_name = full hashed relative path). Legacy plaintext map
-        // files and extension-stripping are only fallbacks for folders
-        // encrypted by older versions.
-        let (original_rel_path, expected_plain_sha256) =
-            match database.get_latest_encrypted_file_by_stored_name(fingerprint, &rel_str)? {
-                Some(rec) => (PathBuf::from(rec.stored_rel_path), rec.plain_sha256.clone()),
-                None => match database
-                    .get_latest_encrypted_file_by_stored_basename(fingerprint, &file_name)?
-                {
-                    // File was moved to a different folder: keep it in its
-                    // current (unhashed) parent, restore original basename.
-                    Some(rec) => {
-                        let expected = rec.plain_sha256.clone();
-                        let original_basename = Path::new(&rec.stored_rel_path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| file_name.clone());
-                        let current_parent: PathBuf = rel_path
-                            .parent()
-                            .map(|p| {
-                                p.components()
-                                    .map(|c| resolve_component(&c.as_os_str().to_string_lossy()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        (current_parent.join(original_basename), expected)
-                    }
-                    None => (
-                        rename_map
-                            .get(&rel_str)
-                            .or_else(|| rename_map.get(&file_name))
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| unhash_rel_path(rel_path, &ext)),
-                        None,
-                    ),
+        // (stored_name = full hashed relative path). Lookups are scoped
+        // to this folder's encrypt vault first (preloaded maps above):
+        // the same hashed relative path exists in every vault, so an
+        // unscoped "latest" lookup can return another vault's record
+        // (wrong plain_sha256) and block decryption. The unscoped
+        // fallbacks cover folders renamed or files moved after
+        // encryption. Legacy plaintext map files and
+        // extension-stripping are only fallbacks for folders encrypted
+        // by older versions.
+        let scoped_by_name = scoped_by_name_map.get(&rel_str).cloned();
+        let scoped_by_basename = if scoped_by_name.is_none() {
+            scoped_by_basename_map.get(&file_name).cloned()
+        } else {
+            None
+        };
+        let (original_rel_path, expected_plain_sha256, record_node_id, record_is_scoped) =
+            match scoped_by_name.or(scoped_by_basename) {
+                Some(rec) => (
+                    PathBuf::from(rec.stored_rel_path),
+                    rec.plain_sha256.clone(),
+                    Some(rec.node_id),
+                    true,
+                ),
+                None => match database.get_latest_encrypted_file_by_stored_name(fingerprint, &rel_str)? {
+                    Some(rec) => (PathBuf::from(rec.stored_rel_path), rec.plain_sha256.clone(), Some(rec.node_id), false),
+                    None => match database
+                        .get_latest_encrypted_file_by_stored_basename(fingerprint, &file_name)?
+                    {
+                        // File was moved to a different folder: keep it in its
+                        // current (unhashed) parent, restore original basename.
+                        Some(rec) => {
+                            let expected = rec.plain_sha256.clone();
+                            let node_id = rec.node_id;
+                            let original_basename = Path::new(&rec.stored_rel_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| file_name.clone());
+                            let current_parent: PathBuf = rel_path
+                                .parent()
+                                .map(|p| {
+                                    p.components()
+                                        .map(|c| resolve_component(&c.as_os_str().to_string_lossy()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (current_parent.join(original_basename), expected, Some(node_id), false)
+                        }
+                        None => (
+                            rename_map
+                                .get(&rel_str)
+                                .or_else(|| rename_map.get(&file_name))
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| unhash_rel_path(rel_path, &ext)),
+                            None,
+                            None,
+                            false,
+                        ),
+                    },
                 },
             };
 
@@ -511,7 +648,43 @@ fn decrypt_folder_impl(
                         .push((src_path.to_path_buf(), "destination already exists".into()));
                     continue;
                 }
-                if let Err(e) = std::fs::rename(&tmp_path, &dst_path) {
+                // Preserved symlink: the verified plaintext is the raw
+                // link target; recreate the link instead of a file.
+                let is_symlink = record_node_id
+                    .and_then(|nid| database.get_symlink_target(nid).ok().flatten())
+                    .is_some();
+                if is_symlink {
+                    let target_bytes = match std::fs::read(&tmp_path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            std::fs::remove_file(&tmp_path).ok();
+                            result.failed_files.push((
+                                src_path.to_path_buf(),
+                                format!("reading decrypted link target failed: {}", e),
+                            ));
+                            continue;
+                        }
+                    };
+                    std::fs::remove_file(&tmp_path).ok();
+                    #[cfg(unix)]
+                    let link_result = {
+                        use std::os::unix::ffi::OsStrExt;
+                        std::os::unix::fs::symlink(
+                            std::ffi::OsStr::from_bytes(&target_bytes),
+                            &dst_path,
+                        )
+                    };
+                    #[cfg(not(unix))]
+                    let link_result: std::io::Result<()> =
+                        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "symlinks unsupported"));
+                    if let Err(e) = link_result {
+                        result.failed_files.push((
+                            src_path.to_path_buf(),
+                            format!("creating symlink failed: {}", e),
+                        ));
+                        continue;
+                    }
+                } else if let Err(e) = std::fs::rename(&tmp_path, &dst_path) {
                     std::fs::remove_file(&tmp_path).ok();
                     result.failed_files.push((
                         src_path.to_path_buf(),
@@ -541,6 +714,31 @@ fn decrypt_folder_impl(
                     fingerprint,
                     computed_hash.as_deref(),
                 )?;
+                if is_symlink {
+                    if let Some(nid) = record_node_id {
+                        if let Ok(Some(target)) = database.get_symlink_target(nid) {
+                            if let Err(e) = database.record_symlink_file(node_id, vault_id, &target) {
+                                eprintln!("WARNING: failed to record symlink for {:?}: {}", dst_path, e);
+                            }
+                        }
+                    }
+                }
+                // Retire the encrypt-time row so it no longer matches
+                // state='encrypted' lookups (which previously let a newer
+                // same-stored-name vault shadow this file forever). Only
+                // for scoped hits: a global-fallback hit (e.g. decrypting
+                // a copy of the folder) belongs to another vault whose
+                // rows must stay usable for the original folder.
+                if record_is_scoped {
+                    if let Some(old_node_id) = record_node_id {
+                        if let Err(e) = database.update_encrypted_file_state(old_node_id, "decrypted") {
+                            eprintln!(
+                                "WARNING: failed to mark encrypt record decrypted for {:?}: {}",
+                                src_path, e
+                            );
+                        }
+                    }
+                }
                 if let Err(e) = std::fs::remove_file(src_path) {
                     eprintln!(
                         "WARNING: Failed to delete encrypted file {:?}: {}",
@@ -562,12 +760,14 @@ fn decrypt_folder_impl(
 
     if result.failed_files.is_empty() {
         remove_rename_maps(src);
+        // Clean up only the hashed directories that were restored above
+        // (deepest first); each has been restored under its original name, so
+        // removing the now-empty hashed dir loses nothing. Directories added
+        // after encryption resolve to themselves and are never touched.
+        // Skipped when any file failed: the vault must stay intact and
+        // retryable rather than restructured around the failures.
+        remove_dirs_deepest_first(src, &restored_hashed_dirs);
     }
-    // Clean up only the hashed directories that were restored above
-    // (deepest first); each has been restored under its original name, so
-    // removing the now-empty hashed dir loses nothing. Directories added
-    // after encryption resolve to themselves and are never touched.
-    remove_dirs_deepest_first(src, &restored_hashed_dirs);
 
     // Update vault status to complete
     database.update_vault(vault_id, "decrypted", Some(now()))?;
@@ -1054,6 +1254,147 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+    }
+
+    fn unlocked_session(dir: &Path) -> Session {
+        let (priv_key, _pub) = crate::crypto::keys::generate_rsa_keypair(2048).unwrap();
+        let key_path = dir.join("key.pem");
+        crate::crypto::keys::save_private_key_pem(&priv_key, &key_path, Some("test-passphrase"))
+            .unwrap();
+        let session = Session::new();
+        session.unlock(&key_path, Some("test-passphrase")).unwrap();
+        session
+    }
+
+    fn folder_crypt(session: &Session, src: &Path, encrypt: bool) -> OperationResult {
+        let db = session.database().unwrap();
+        let fp = session.key_fingerprint().unwrap();
+        if encrypt {
+            encrypt_folder_rust(
+                &session.public_key().unwrap(), &fp, &db, src, src, "ciphernest",
+                |_, _, _| {}, None,
+            ).unwrap()
+        } else {
+            decrypt_folder_rust(
+                &session.private_key().unwrap(), &fp, &db, src, src, "ciphernest",
+                |_, _, _| {}, None,
+            ).unwrap()
+        }
+    }
+
+    #[test]
+    fn same_stored_name_in_two_vaults_both_decrypt() {
+        // Regression: vault-root `Dockerfile` hashes to the same stored
+        // name in every vault. Decrypting the older vault used to verify
+        // against the newer vault's plain_sha256 and fail forever.
+        let dir = tempfile::tempdir().unwrap();
+        let session = unlocked_session(dir.path());
+        let a = dir.path().join("folderA");
+        let b = dir.path().join("folderB");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("Dockerfile"), b"FROM alpha\n").unwrap();
+        std::fs::write(b.join("Dockerfile"), b"FROM beta-longer\n").unwrap();
+
+        assert_eq!(folder_crypt(&session, &a, true).failed_files.len(), 0);
+        assert_eq!(folder_crypt(&session, &b, true).failed_files.len(), 0);
+        // Decrypt the OLDER vault first — the order that used to fail.
+        let ra = folder_crypt(&session, &a, false);
+        assert_eq!(ra.failed_files.len(), 0, "{:?}", ra.failed_files);
+        assert_eq!(std::fs::read(a.join("Dockerfile")).unwrap(), b"FROM alpha\n");
+        let rb = folder_crypt(&session, &b, false);
+        assert_eq!(rb.failed_files.len(), 0, "{:?}", rb.failed_files);
+        assert_eq!(std::fs::read(b.join("Dockerfile")).unwrap(), b"FROM beta-longer\n");
+    }
+
+    #[test]
+    fn decrypting_a_copy_does_not_poison_the_original_vault() {
+        // Regression: decrypting a COPY of an encrypted folder goes
+        // through the global fallback lookup. It must not retire the
+        // original vault's encrypt rows, or the in-place decrypt of the
+        // original can no longer find them (state='encrypted' misses)
+        // and falls through to wrong records / sha mismatches.
+        fn copy_tree(src: &Path, dst: &Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let target = dst.join(entry.file_name());
+                if path.is_dir() {
+                    copy_tree(&path, &target);
+                } else {
+                    std::fs::copy(&path, &target).unwrap();
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let session = unlocked_session(dir.path());
+        let a = dir.path().join("folderA");
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::write(a.join("Dockerfile"), b"FROM alpha\n").unwrap();
+        std::fs::write(a.join("sub/data.txt"), b"data\n").unwrap();
+        assert_eq!(folder_crypt(&session, &a, true).failed_files.len(), 0);
+
+        let copy = dir.path().join("folderA-copy");
+        copy_tree(&a, &copy);
+        let rc = folder_crypt(&session, &copy, false);
+        assert_eq!(rc.failed_files.len(), 0, "copy decrypt: {:?}", rc.failed_files);
+        assert_eq!(std::fs::read(copy.join("Dockerfile")).unwrap(), b"FROM alpha\n");
+
+        let ra = folder_crypt(&session, &a, false);
+        assert_eq!(ra.failed_files.len(), 0, "original decrypt after copy: {:?}", ra.failed_files);
+        assert_eq!(std::fs::read(a.join("Dockerfile")).unwrap(), b"FROM alpha\n");
+        assert_eq!(std::fs::read(a.join("sub/data.txt")).unwrap(), b"data\n");
+    }
+
+    #[test]
+    fn hidden_files_and_symlinks_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unlocked_session(dir.path());
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+        std::fs::create_dir_all(root.join("empty_dir")).unwrap();
+        std::fs::write(root.join(".dotfile"), b"dot\n").unwrap();
+        std::fs::write(root.join(".hidden_dir/inner.txt"), b"inner\n").unwrap();
+        std::fs::write(root.join("regular.txt"), b"regular\n").unwrap();
+        std::os::unix::fs::symlink("regular.txt", root.join("good_link")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent-xyz", root.join("broken_link")).unwrap();
+
+        let enc = folder_crypt(&session, &root, true);
+        assert_eq!(enc.failed_files.len(), 0, "{:?}", enc.failed_files);
+        assert_eq!(enc.processed_files, 5);
+        // Nothing plaintext (regular files or symlinks) may remain.
+        fn assert_all_encrypted(dir: &Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let ft = entry.file_type().unwrap();
+                assert!(!ft.is_symlink(), "symlink left behind: {:?}", path);
+                if ft.is_dir() {
+                    assert_all_encrypted(&path);
+                } else {
+                    assert!(
+                        path.to_string_lossy().ends_with(".ciphernest"),
+                        "plaintext left behind: {:?}",
+                        path
+                    );
+                }
+            }
+        }
+        assert_all_encrypted(&root);
+
+        let dec = folder_crypt(&session, &root, false);
+        assert_eq!(dec.failed_files.len(), 0, "{:?}", dec.failed_files);
+        assert_eq!(dec.processed_files, 5);
+        assert_eq!(std::fs::read(root.join(".dotfile")).unwrap(), b"dot\n");
+        assert_eq!(std::fs::read(root.join(".hidden_dir/inner.txt")).unwrap(), b"inner\n");
+        assert_eq!(std::fs::read(root.join("regular.txt")).unwrap(), b"regular\n");
+        assert!(root.join("empty_dir").is_dir());
+        assert_eq!(std::fs::read_link(root.join("good_link")).unwrap(), Path::new("regular.txt"));
+        assert_eq!(
+            std::fs::read_link(root.join("broken_link")).unwrap(),
+            Path::new("/nonexistent-xyz")
+        );
     }
 
     #[test]

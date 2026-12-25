@@ -663,6 +663,131 @@ impl Database {
         Ok(row)
     }
 
+    /// Record that the encrypted placeholder for `node_id` represents a
+    /// symlink whose target is `target` (lossy copy; see schema comment).
+    pub fn record_symlink_file(&self, node_id: i64, vault_id: i64, target: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO symlink_files (node_id, vault_id, target) VALUES (?, ?, ?)",
+            params![node_id, vault_id, target],
+        )?;
+        Ok(())
+    }
+
+    /// Link target recorded for `node_id`, if it was a preserved symlink.
+    pub fn get_symlink_target(&self, node_id: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT target FROM symlink_files WHERE node_id = ?",
+            params![node_id],
+            |row| row.get::<_, String>(0),
+        ).optional()?;
+        Ok(row)
+    }
+
+    /// Latest encrypted record for a stored name within vaults whose root
+    /// path is `vault_root`. Vault scoping matters: the same hashed
+    /// relative path (e.g. a vault-root `Dockerfile`) exists in every
+    /// vault, so the unscoped latest-record lookup can return another
+    /// vault's record (and its plain_sha256) and block decryption.
+    /// Matching is by encrypt-vault status ('complete'/'encrypting'),
+    /// deliberately NOT by `ef.state`: a decrypt of a *copy* of the
+    /// folder goes through the global fallback and must not make this
+    /// vault's rows invisible — and decrypt-operation vaults (status
+    /// 'decrypted', whose rows carry hashed stored_rel_paths) are
+    /// excluded by the status filter instead.
+    pub fn get_latest_encrypted_file_by_stored_name_for_vault_root(
+        &self,
+        key_fingerprint: &str,
+        stored_name: &str,
+        vault_root: &str,
+    ) -> Result<Option<EncryptedFileRecordV2>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT ef.id, ef.node_id, ef.vault_id, ef.stored_name, ef.stored_rel_path, ef.size_bytes, ef.state, ef.key_fingerprint, ef.encrypted_at, ef.plain_sha256 FROM encrypted_files ef JOIN vaults v ON ef.vault_id = v.id WHERE ef.key_fingerprint = ? AND v.root_path = ? AND v.status IN ('complete', 'encrypting') AND ef.stored_name = ? ORDER BY ef.encrypted_at DESC, ef.id DESC LIMIT 1",
+            params![key_fingerprint, vault_root, stored_name],
+            |row| Ok(EncryptedFileRecordV2 {
+                id: row.get(0)?,
+                node_id: row.get(1)?,
+                vault_id: row.get(2)?,
+                stored_name: row.get(3)?,
+                stored_rel_path: row.get(4)?,
+                size_bytes: row.get(5)?,
+                state: row.get(6)?,
+                key_fingerprint: row.get(7)?,
+                encrypted_at: row.get(8)?,
+                plain_sha256: row.get(9)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    /// Vault-root-scoped variant of `get_latest_encrypted_file_by_stored_basename`.
+    pub fn get_latest_encrypted_file_by_stored_basename_for_vault_root(
+        &self,
+        key_fingerprint: &str,
+        stored_basename: &str,
+        vault_root: &str,
+    ) -> Result<Option<EncryptedFileRecordV2>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn.query_row(
+            "SELECT ef.id, ef.node_id, ef.vault_id, ef.stored_name, ef.stored_rel_path, ef.size_bytes, ef.state, ef.key_fingerprint, ef.encrypted_at, ef.plain_sha256 FROM encrypted_files ef JOIN vaults v ON ef.vault_id = v.id WHERE ef.key_fingerprint = ? AND v.root_path = ? AND v.status IN ('complete', 'encrypting') AND (ef.stored_name = ? OR ef.stored_name LIKE '%/' || ?) ORDER BY ef.encrypted_at DESC, ef.id DESC LIMIT 1",
+            params![key_fingerprint, vault_root, stored_basename, stored_basename],
+            |row| Ok(EncryptedFileRecordV2 {
+                id: row.get(0)?,
+                node_id: row.get(1)?,
+                vault_id: row.get(2)?,
+                stored_name: row.get(3)?,
+                stored_rel_path: row.get(4)?,
+                size_bytes: row.get(5)?,
+                state: row.get(6)?,
+                key_fingerprint: row.get(7)?,
+                encrypted_at: row.get(8)?,
+                plain_sha256: row.get(9)?,
+            }),
+        ).optional()?;
+        Ok(row)
+    }
+
+    /// All encrypt-vault records for the given vault root paths, latest
+    /// first. Used to preload decrypt lookups into memory maps once per
+    /// folder operation instead of querying per file (with 23k files the
+    /// per-file queries dominated decrypt time). `exclude_vault_id` is
+    /// the current decrypt operation's own vault.
+    pub fn get_encrypted_files_for_vault_roots(
+        &self,
+        key_fingerprint: &str,
+        vault_roots: &[String],
+        exclude_vault_id: i64,
+    ) -> Result<Vec<EncryptedFileRecordV2>> {
+        let conn = self.conn.lock().unwrap();
+        let mut all = Vec::new();
+        for root in vault_roots {
+            let mut stmt = conn.prepare(
+                "SELECT ef.id, ef.node_id, ef.vault_id, ef.stored_name, ef.stored_rel_path, ef.size_bytes, ef.state, ef.key_fingerprint, ef.encrypted_at, ef.plain_sha256 FROM encrypted_files ef JOIN vaults v ON ef.vault_id = v.id WHERE ef.key_fingerprint = ? AND v.root_path = ? AND v.status IN ('complete', 'encrypting') AND ef.vault_id != ? ORDER BY ef.encrypted_at DESC, ef.id DESC",
+            )?;
+            let rows = stmt.query_map(params![key_fingerprint, root, exclude_vault_id], |row| {
+                Ok(EncryptedFileRecordV2 {
+                    id: row.get(0)?,
+                    node_id: row.get(1)?,
+                    vault_id: row.get(2)?,
+                    stored_name: row.get(3)?,
+                    stored_rel_path: row.get(4)?,
+                    size_bytes: row.get(5)?,
+                    state: row.get(6)?,
+                    key_fingerprint: row.get(7)?,
+                    encrypted_at: row.get(8)?,
+                    plain_sha256: row.get(9)?,
+                })
+            })?;
+            for row in rows {
+                all.push(row?);
+            }
+        }
+        all.sort_by(|a, b| b.encrypted_at.cmp(&a.encrypted_at).then(b.id.cmp(&a.id)));
+        Ok(all)
+    }
+
     /// Map of stored (hashed) relative path -> original relative path for
     /// all currently-encrypted files under this key (latest record wins).
     /// Used by the TUI to display original filenames for hashed files.

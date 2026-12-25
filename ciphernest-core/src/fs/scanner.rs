@@ -9,11 +9,22 @@ pub struct FileEntry {
     pub relative_path: PathBuf,
     pub size: u64,
     pub is_encrypted: bool,
+    /// True when `path` itself is a symlink. The entry is the link, not
+    /// its target: `size` is the target-path length and `link_target`
+    /// holds the raw target. Folder encryption preserves these as links
+    /// (the target bytes become the encrypted placeholder's plaintext);
+    /// they are never followed when `follow_symlinks` is false.
+    pub is_symlink: bool,
+    pub link_target: Option<PathBuf>,
 }
 
 /// Scan a directory tree. Returns (files, relative directory paths).
-/// Directories (including empty ones) are reported so callers can mirror
-/// them instead of silently dropping them.
+/// Directories (including empty and hidden ones) are reported so callers
+/// can mirror them instead of silently dropping them. Hidden files and
+/// directories are included: encrypting a folder must not leave dotfiles
+/// (e.g. `.git` trees, `.bashrc`) behind in plaintext. The legacy
+/// plaintext rename-map files are the only exception — they are
+/// metadata, removed by the operations layer after use.
 pub fn scan_directory(root: &Path, follow_symlinks: bool) -> Result<(Vec<FileEntry>, Vec<PathBuf>)> {
     let root = fs::canonicalize(root)?;
     let mut entries = Vec::new();
@@ -35,16 +46,53 @@ fn scan_dir_recursive(
         let entry = entry?;
         let path = entry.path();
 
-        // Skip hidden files and directories (starting with .)
+        // Legacy plaintext rename maps are metadata, not user files.
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with('.') {
+            if name == ".ciphernest_map" || name == ".xyris_map" {
                 continue;
             }
         }
 
         let file_type = entry.file_type()?;
 
-        if file_type.is_symlink() && !follow_symlinks {
+        if file_type.is_symlink() {
+            let relative = path.strip_prefix(root)
+                .map_err(|_| XyrisError::InvalidFormat("Path prefix mismatch".into()))?
+                .to_path_buf();
+            if follow_symlinks {
+                // Resolve through the link as a regular path.
+                let target_meta = fs::metadata(&path).ok();
+                match target_meta {
+                    Some(m) if m.is_dir() => {
+                        dirs.push(relative.clone());
+                        scan_dir_recursive(root, &path, entries, dirs, follow_symlinks)?;
+                    }
+                    Some(m) if m.is_file() => {
+                        entries.push(FileEntry {
+                            path: path.clone(),
+                            relative_path: relative,
+                            size: m.len(),
+                            is_encrypted: is_xyris_file(&path),
+                            is_symlink: false,
+                            link_target: None,
+                        });
+                    }
+                    _ => {} // broken link with follow=true: nothing to scan
+                }
+            } else {
+                // Record the link itself; never follow it (targets may be
+                // outside the tree or nonexistent).
+                let target = fs::read_link(&path)?;
+                let size = target.as_os_str().len() as u64;
+                entries.push(FileEntry {
+                    path,
+                    relative_path: relative,
+                    size,
+                    is_encrypted: false,
+                    is_symlink: true,
+                    link_target: Some(target),
+                });
+            }
             continue;
         }
 
@@ -66,6 +114,8 @@ fn scan_dir_recursive(
                 relative_path: relative,
                 size: metadata.len(),
                 is_encrypted,
+                is_symlink: false,
+                link_target: None,
             });
         }
     }

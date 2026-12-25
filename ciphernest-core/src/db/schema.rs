@@ -55,6 +55,16 @@ CREATE TABLE IF NOT EXISTS encrypted_files (
     UNIQUE(vault_id, stored_rel_path)
 );
 
+-- Symlinks preserved across folder encrypt/decrypt: node_id of the
+-- encrypted placeholder file (whose plaintext is the target bytes) ->
+-- original link target (lossy UTF-8 copy; authoritative target bytes are
+-- the verified decrypted placeholder content).
+CREATE TABLE IF NOT EXISTS symlink_files (
+    node_id INTEGER PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    vault_id INTEGER NOT NULL REFERENCES vaults(id) ON DELETE CASCADE,
+    target TEXT NOT NULL
+);
+
 -- Operations history (unchanged, but add vault_id)
 CREATE TABLE IF NOT EXISTS operations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -87,6 +97,11 @@ CREATE INDEX IF NOT EXISTS idx_operations_vault ON operations(vault_id);
 CREATE INDEX IF NOT EXISTS idx_operations_type ON operations(operation_type);
 CREATE INDEX IF NOT EXISTS idx_operations_started ON operations(started_at);
 CREATE INDEX IF NOT EXISTS idx_key_metadata_fp ON key_metadata(fingerprint);
+-- Lookup indexes for decrypt: per-file stored-name lookups otherwise scan
+-- the whole encrypted_files table (hundreds of thousands of rows in
+-- long-lived DBs), which dominated decrypt time at 23k-file scale.
+CREATE INDEX IF NOT EXISTS idx_encrypted_files_lookup ON encrypted_files(key_fingerprint, stored_name, state, encrypted_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_vaults_root_lookup ON vaults(key_fingerprint, root_path, status);
 ";
 
 pub const SCHEMA_VERSION: i64 = 2;
