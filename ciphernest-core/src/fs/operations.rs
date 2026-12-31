@@ -207,8 +207,10 @@ fn encrypt_folder_impl(
         database.get_or_create_node_path(vault_id, Some(root_node_id), dir_rel, "dir")?;
     }
 
+    let mut cancelled = false;
     for entry in encryptable {
         if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
             break;
         }
 
@@ -361,17 +363,22 @@ fn encrypt_folder_impl(
         }
     }
 
-    // Remove only the original directories (deepest first). Each now has a
-    // hashed mirror on disk, so removing the empty original loses nothing;
-    // hashed mirror dirs (different names) are never touched by this.
-    remove_dirs_deepest_first(src, &dirs);
+    // A cancelled or partially failed encryption must never be reported
+    // as complete: the vault stays retryable (status "failed") and the
+    // tree is restructured only when every file was processed.
+    let success = !cancelled && result.failed_files.is_empty();
+    if success {
+        // Remove only the original directories (deepest first). Each now has a
+        // hashed mirror on disk, so removing the empty original loses nothing;
+        // hashed mirror dirs (different names) are never touched by this.
+        remove_dirs_deepest_first(src, &dirs);
 
-    // No plaintext rename map file: original-name mappings live only in
-    // the SQLCipher database. Remove any stale map left by older versions.
-    remove_rename_maps(dst);
+        // No plaintext rename map file: original-name mappings live only in
+        // the SQLCipher database. Remove any stale map left by older versions.
+        remove_rename_maps(dst);
+    }
 
-    // Update vault status to complete
-    database.update_vault(vault_id, "complete", Some(now()))?;
+    database.update_vault(vault_id, if success { "complete" } else { "failed" }, Some(now()))?;
 
     Ok(result)
 }
@@ -530,8 +537,10 @@ fn decrypt_folder_impl(
         }
     }
 
+    let mut cancelled = false;
     for entry in decryptable {
         if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
             break;
         }
 
@@ -765,7 +774,8 @@ fn decrypt_folder_impl(
         }
     }
 
-    if result.failed_files.is_empty() {
+    let success = !cancelled && result.failed_files.is_empty();
+    if success {
         remove_rename_maps(src);
         // Clean up only the hashed directories that were restored above
         // (deepest first); each has been restored under its original name, so
@@ -776,8 +786,9 @@ fn decrypt_folder_impl(
         remove_dirs_deepest_first(src, &restored_hashed_dirs);
     }
 
-    // Update vault status to complete
-    database.update_vault(vault_id, "decrypted", Some(now()))?;
+    // A cancelled or partially failed decryption is not a completed
+    // decryption: mark the vault failed so it stays retryable.
+    database.update_vault(vault_id, if success { "decrypted" } else { "failed" }, Some(now()))?;
 
     Ok(result)
 }
@@ -1401,6 +1412,127 @@ mod tests {
         assert_eq!(
             std::fs::read_link(root.join("broken_link")).unwrap(),
             Path::new("/nonexistent-xyz")
+        );
+    }
+
+    fn latest_vault_status(session: &Session, root: &Path) -> Option<String> {
+        let db = session.database()?;
+        let fp = session.key_fingerprint()?;
+        db.get_recent_vaults(&fp, 20)
+            .ok()?
+            .into_iter()
+            .find(|v| v.root_path == root.to_string_lossy())
+            .map(|v| v.status)
+    }
+
+    #[test]
+    fn cancelled_encrypt_marks_vault_failed_and_preserves_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unlocked_session(dir.path());
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("data.txt"), b"data\n").unwrap();
+
+        let db = session.database().unwrap();
+        let fp = session.key_fingerprint().unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let result = encrypt_folder_rust(
+            &session.public_key().unwrap(),
+            &fp,
+            &db,
+            &root,
+            &root,
+            "ciphernest",
+            |_, _, _| {},
+            Some(cancel),
+        )
+        .unwrap();
+
+        assert_eq!(result.processed_files, 0);
+        // The plaintext original must survive a cancelled encryption.
+        assert_eq!(std::fs::read(root.join("data.txt")).unwrap(), b"data\n");
+        // A cancelled encryption is not a completed vault.
+        assert_eq!(
+            latest_vault_status(&session, &root).as_deref(),
+            Some("failed")
+        );
+    }
+
+    #[test]
+    fn cancelled_decrypt_marks_vault_failed_and_preserves_ciphertext() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unlocked_session(dir.path());
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("data.txt"), b"data\n").unwrap();
+        assert_eq!(folder_crypt(&session, &root, true).failed_files.len(), 0);
+
+        let db = session.database().unwrap();
+        let fp = session.key_fingerprint().unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let result = decrypt_folder_rust(
+            &session.private_key().unwrap(),
+            &fp,
+            &db,
+            &root,
+            &root,
+            "ciphernest",
+            |_, _, _| {},
+            Some(cancel),
+        )
+        .unwrap();
+
+        assert_eq!(result.processed_files, 0);
+        // The encrypted vault is untouched by a cancelled decryption.
+        assert_eq!(
+            latest_vault_status(&session, &root).as_deref(),
+            Some("failed")
+        );
+        // A retry without cancellation still restores the plaintext.
+        let retry = folder_crypt(&session, &root, false);
+        assert_eq!(retry.failed_files.len(), 0, "{:?}", retry.failed_files);
+        assert_eq!(std::fs::read(root.join("data.txt")).unwrap(), b"data\n");
+    }
+
+    #[test]
+    fn partial_decrypt_marks_vault_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = unlocked_session(dir.path());
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("good.txt"), b"good\n").unwrap();
+        std::fs::write(root.join("bad.txt"), b"bad-data\n").unwrap();
+        assert_eq!(folder_crypt(&session, &root, true).failed_files.len(), 0);
+
+        // Corrupt one ciphertext: its GCM tag must fail on decrypt.
+        fn corrupt_first_ciphertext(dir: &Path) -> bool {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if corrupt_first_ciphertext(&path) {
+                        return true;
+                    }
+                } else if path
+                    .to_string_lossy()
+                    .ends_with(".ciphernest")
+                {
+                    let mut data = std::fs::read(&path).unwrap();
+                    let last = data.len() - 1;
+                    data[last] ^= 0xFF;
+                    std::fs::write(&path, &data).unwrap();
+                    return true;
+                }
+            }
+            false
+        }
+        assert!(corrupt_first_ciphertext(&root));
+
+        let result = folder_crypt(&session, &root, false);
+        assert_eq!(result.failed_files.len(), 1, "{:?}", result.failed_files);
+        assert_eq!(result.processed_files, 1);
+        assert_eq!(
+            latest_vault_status(&session, &root).as_deref(),
+            Some("failed")
         );
     }
 
